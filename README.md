@@ -46,6 +46,9 @@ bun run bin/signet-check.ts --target http://localhost:8080
 
 - The server is crypto-blind: it stores ciphertext, entry keys, sizes, and
   hashes. It never sees plaintext, passphrases, or private keys.
+- Custody (the passphrase and the signing key) lives in the OS keychain when
+  one is available, else in a `0600` file. `SIGNET_CUSTODY=file` forces the
+  file.
 - Identity is `did:key` (required) and `did:web` (optional). Key rotation uses
   signed successor attestations; the namespace stays bound to the genesis DID.
   Key loss is total loss.

@@ -3,13 +3,15 @@
  * any MCP-capable harness (Claude Code, Cursor, opencode, SDK agents).
  *
  * It is a thin wrapper over SignetClient: the passphrase and the Ed25519
- * holder key live in THIS local process (loaded from the 0600 custody file,
- * SIGNET_PASSPHRASE may override), so encryption/decryption/signing happen
- * here and the remote store still only ever sees ciphertext (SN-100/034).
+ * holder key live in THIS local process (loaded from the OS keychain or the
+ * 0600 custody file, SIGNET_PASSPHRASE may override), so
+ * encryption/decryption/signing happen here and the remote store still only
+ * ever sees ciphertext (SN-100/034).
  * Tool logic is in ./tools.ts; this file just binds it to the MCP protocol.
  *
  * Config (env): SIGNET_URL (default http://localhost:8080),
- * SIGNET_HOME (custody dir), SIGNET_PASSPHRASE (optional override),
+ * SIGNET_HOME (custody dir), SIGNET_CUSTODY (auto|file),
+ * SIGNET_PASSPHRASE (optional override),
  * SIGNET_SCAN (block|warn|off), SIGNET_WORKSPACE_SCOPE (optional override
  * for the workspace scope recall filters project learnings by; defaults
  * to the basename of the cwd the harness spawned this server in).

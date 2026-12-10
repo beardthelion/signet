@@ -5,15 +5,24 @@
  * holder's Ed25519 signing key. Both live client-side only - a conformant
  * store MUST NEVER receive either, and nothing in this module sends them
  * anywhere. Custody is a local-state problem, so the boundary this file
- * defends is the filesystem: secrets go into exactly one `0600` file under
- * the signet state dir (default `~/.signet/`, `SIGNET_HOME` override),
- * never into the workspace, a dotfile the harness might commit, or the store.
+ * defends is the local machine: secrets go into the OS keychain when one is
+ * available, else into exactly one `0600` file under the signet state dir
+ * (default `~/.signet/`, `SIGNET_HOME` override). They never go into the
+ * workspace, a dotfile the harness might commit, or the store.
  *
- * The backend is a narrow interface (`CustodyBackend`) so an OS keychain can
- * slot in later; the `0600` file is the required v1 backend and the only one
- * implemented here. Writes are atomic (tmp file + rename) and the tmp
- * file's mode is re-asserted before it lands, since `writeFile`'s mode only
- * applies at creation.
+ * The backend is a narrow interface (`CustodyBackend`). Two implement it:
+ * `KeychainCustodyBackend` (one keychain item holding the custody document)
+ * and `FileCustodyBackend` (atomic tmp+rename, mode 0600).
+ * `defaultCustodyBackend()` also has to pick one:
+ *
+ *   - SIGNET_CUSTODY=file   always the 0600 file (headless servers, CI)
+ *   - SIGNET_CUSTODY=auto   keychain when `detectSecretStore()` finds a tool,
+ *                           else the file (the default)
+ *
+ * The keychain backend reads the file when its item is absent, so an existing
+ * file custody is picked up and migrated on the next save. After a verified
+ * keychain write it removes the plaintext file: leaving both copies would
+ * defeat the point.
  *
  * Export/import (SN-102) moves custody between machines as an encrypted
  * bundle: the secrets JSON is encrypted with a user-supplied export
@@ -26,12 +35,14 @@
  * SN-103: key loss is total loss. There is deliberately no recovery path.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import { DidKey, RotationAttestation } from '../types/index.ts'
 import { decryptEntry, deriveKey, encryptEntry } from './crypto.ts'
+import { detectSecretStore, type SecretStore } from './keychain.ts'
 
 /** What custody protects: both secrets, plus the rotation/auth state. */
 export const CustodySecrets = z.object({
@@ -50,9 +61,8 @@ export const CustodySecrets = z.object({
 export type CustodySecrets = z.infer<typeof CustodySecrets>
 
 /**
- * The custody persistence contract. v1 ships only the file backend below;
- * an OS-keychain backend implements this same three-method surface so the
- * swap touches nothing else.
+ * The custody persistence contract. The keychain and file backends implement
+ * this same three-method surface, so a caller never knows which one it holds.
  */
 export interface CustodyBackend {
   /** The stored secrets, or null when this machine holds none. */
@@ -69,6 +79,28 @@ export function signetHome(): string {
 }
 
 const CUSTODY_FILE = 'custody.json'
+
+/**
+ * Parse one custody document. Invalid JSON lands in the same fail-closed
+ * refusal as a schema miss - a bare SyntaxError would leak a parse detail,
+ * not an instruction.
+ */
+function parseSecrets(raw: string, where: string): CustodySecrets {
+  let json: unknown
+  try {
+    json = JSON.parse(raw)
+  } catch {
+    json = undefined
+  }
+  const parsed = CustodySecrets.safeParse(json)
+  if (!parsed.success) {
+    throw new Error(
+      `custody in ${where} is unreadable or malformed; refusing to guess. ` +
+        'Restore it with `signet import`.',
+    )
+  }
+  return parsed.data
+}
 
 /** `0600` custody file under the state dir - never a committable path. */
 export class FileCustodyBackend implements CustodyBackend {
@@ -88,22 +120,7 @@ export class FileCustodyBackend implements CustodyBackend {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
       throw err
     }
-    // Invalid JSON lands in the same fail-closed refusal as a schema miss -
-    // a bare SyntaxError would leak a parse detail, not an instruction.
-    let json: unknown
-    try {
-      json = JSON.parse(raw)
-    } catch {
-      json = undefined
-    }
-    const parsed = CustodySecrets.safeParse(json)
-    if (!parsed.success) {
-      throw new Error(
-        `custody file ${this.path} is unreadable or malformed; refusing to guess. ` +
-          'Restore it with `signet import`.',
-      )
-    }
-    return parsed.data
+    return parseSecrets(raw, this.path)
   }
 
   async save(secrets: CustodySecrets): Promise<void> {
@@ -117,14 +134,95 @@ export class FileCustodyBackend implements CustodyBackend {
     renameSync(tmp, this.path)
   }
 
+  /** Delete the file. Called only after a verified keychain write. */
+  remove(): void {
+    rmSync(this.path, { force: true })
+  }
+
   describe(): string {
-    return this.path
+    return `${this.path} (0600)`
   }
 }
 
-/** The v1 backend (file). The keychain backend, when it lands, slots in here. */
+/**
+ * Custody in the OS keychain, one item per state dir (SN-101).
+ *
+ * The item holds the same JSON document the 0600 file holds, so rotation
+ * state and the anti-rollback floors move with the secrets. The account is
+ * the hash of the state dir's absolute path: two signet homes on one machine
+ * stay separate, and a moved home needs `signet import` (the same as losing
+ * any local state).
+ *
+ * Load falls back to the file when the keychain has no item, so existing file
+ * custody keeps working and is migrated on the next save. A present but
+ * malformed item fails closed - it is not "absent", and quietly using a file
+ * that may be older would hide the damage.
+ */
+export class KeychainCustodyBackend implements CustodyBackend {
+  readonly store: SecretStore
+  readonly file: FileCustodyBackend
+  /** Keychain account: sha256 of the state dir's absolute path. */
+  readonly account: string
+
+  constructor(store: SecretStore, file: FileCustodyBackend) {
+    this.store = store
+    this.file = file
+    this.account = createHash('sha256').update(resolve(file.dir)).digest('hex')
+  }
+
+  async load(): Promise<CustodySecrets | null> {
+    const raw = this.store.read(this.account)
+    if (raw !== null) {
+      return parseSecrets(raw, `${this.store.name} item ${this.account.slice(0, 12)}`)
+    }
+    return this.file.load()
+  }
+
+  async save(secrets: CustodySecrets): Promise<void> {
+    const json = JSON.stringify(secrets)
+    this.store.write(this.account, json)
+    // Read back before deleting the plaintext copy: a write the keychain
+    // silently dropped would otherwise leave no custody at all.
+    if (this.store.read(this.account) !== json) {
+      throw new Error(
+        `the ${this.store.name} write could not be verified; ` +
+          `the custody file at ${this.file.path} was left in place`,
+      )
+    }
+    try {
+      this.file.remove()
+    } catch (err) {
+      throw new Error(
+        `custody is in the ${this.store.name}, but the plaintext file ` +
+          `${this.file.path} could not be removed: ${(err as Error).message}`,
+      )
+    }
+  }
+
+  describe(): string {
+    return `${this.store.name} (account ${this.account.slice(0, 12)})`
+  }
+}
+
+/**
+ * SIGNET_CUSTODY: `auto` (default) uses the OS keychain when one is present,
+ * `file` forces the 0600 file. A typo throws rather than silently choosing a
+ * weaker store than the operator asked for.
+ */
+export function custodyBackendKind(raw = process.env.SIGNET_CUSTODY): 'auto' | 'file' {
+  const value = (raw ?? 'auto').trim().toLowerCase()
+  if (value !== 'auto' && value !== 'file') {
+    throw new Error(`invalid SIGNET_CUSTODY ${JSON.stringify(raw)}: expected one of auto, file`)
+  }
+  return value
+}
+
+/** The backend this machine uses: OS keychain when available, else the file. */
 export function defaultCustodyBackend(dir?: string): CustodyBackend {
-  return new FileCustodyBackend(dir)
+  const file = new FileCustodyBackend(dir)
+  if (custodyBackendKind() === 'file') return file
+  const store = detectSecretStore()
+  return store ? new KeychainCustodyBackend(store, file) : file
 }
 
 export async function loadCustody(dir?: string): Promise<CustodySecrets | null> {

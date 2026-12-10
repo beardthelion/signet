@@ -5,10 +5,12 @@ They have very different endings.
 
 ## Custody loss is passport loss
 
-`~/.signet/custody.json` (0600) is the only place the seed and passphrase
-exist. If it is lost with no backup, the passport is mathematically
-unrecoverable. The server is crypto-blind by design: nothing it stores can
-be decrypted without the passphrase, and no admin path can mint a new one.
+Custody holds the seed and the passphrase. It lives in the OS keychain when
+one is available (macOS keychain, Linux Secret Service), else in
+`~/.signet/custody.json` (0600). If it is lost with no backup, the passport
+is mathematically unrecoverable. Set `SIGNET_CUSTODY=file` to force the file.
+The server is crypto-blind by design: nothing it stores can be decrypted
+without the passphrase, and no admin path can mint a new one.
 
 Prevention is the whole answer:
 
@@ -58,6 +60,10 @@ filesystem backup), the recovery is a deliberate floor reset plus a
 signed republish:
 
 1. Back up custody first: `cp ~/.signet/custody.json ~/.signet/custody.json.bak`.
+   With the keychain backend there is no file to edit; run these steps in
+   file mode instead. `signet export <bundle>`, then
+   `SIGNET_CUSTODY=file signet import <bundle>`, edit the file, and import it
+   back (or keep using file mode).
 2. Inspect the remote content with floor-free custody: `SIGNET_HOME=/tmp/x`
    + import your bundle, then edit `/tmp/x/custody.json` and set the
    `manifestSeqs` entry for your namespace to `0`. Pull and review that

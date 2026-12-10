@@ -22,6 +22,9 @@ import { join } from 'node:path'
 
 process.env.STORE ??= 'fs'
 process.env.SIGNET_DATA_DIR ??= mkdtempSync(join(tmpdir(), 'signet-test-'))
+// Tests must never touch the developer's real OS keychain, and they assert
+// the 0600 file mode. Keychain backends are driven directly with a fake store.
+process.env.SIGNET_CUSTODY ??= 'file'
 process.env.SIGNET_MODE ??= 'local'
 process.env.SIGNET_CAP_MEMORY ??= '1024'
 process.env.SIGNET_CAP_CONFIG ??= '512'

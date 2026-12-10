@@ -20,13 +20,14 @@
  * Env:
  *   SIGNET_URL              default http://localhost:8080
  *   SIGNET_HOME             state dir, default ~/.signet (custody lives here)
+ *   SIGNET_CUSTODY          auto (default: OS keychain, else file) | file
  *   SIGNET_PASSPHRASE       encryption passphrase (falls back to custody)
  *   SIGNET_SCAN             block (default) | warn | off - pre-encryption scan
  *   SIGNET_EXPORT_PASSPHRASE  export-bundle passphrase (else prompted)
  *
- * Trust boundary: secrets (passphrase, Ed25519 key) only ever live in the
- * 0600 custody file under SIGNET_HOME or in this process's memory. The
- * store receives ciphertext only (SN-100/SN-034). Key loss is total loss
+ * Trust boundary: secrets (passphrase, Ed25519 key) only ever live in the OS
+ * keychain, the 0600 custody file under SIGNET_HOME, or this process's
+ * memory. The store receives ciphertext only (SN-100/SN-034). Key loss is total loss
  * (SN-103) - there is no recovery path, and init says so.
  */
 
@@ -37,8 +38,8 @@ import { createInterface } from 'node:readline'
 import { SignetClient } from '../src/client/client.ts'
 import {
   type CustodySecrets,
+  defaultCustodyBackend,
   exportBundle,
-  FileCustodyBackend,
   generatePassphrase,
   importBundle,
   loadCustody,
@@ -145,7 +146,7 @@ function promptSecret(question: string): Promise<string> {
 // ─── Subcommands ────────────────────────────────────────────────────────
 
 async function cmdInit(force: boolean): Promise<void> {
-  const backend = new FileCustodyBackend()
+  const backend = defaultCustodyBackend()
   const existing = await backend.load()
   if (existing && !force) {
     throw new Error(
@@ -187,7 +188,7 @@ async function cmdInit(force: boolean): Promise<void> {
   }
   console.log(`genesis DID: ${identity.did}`)
   console.log(`namespace:   ${namespaceFor(identity.did)}`)
-  console.log(`custody:     ${backend.describe()} (0600)`)
+  console.log(`custody:     ${backend.describe()}`)
   if (!fromEnv) {
     console.log(`passphrase (shown once - back it up now):\n\n  ${passphrase}\n`)
   }
@@ -245,14 +246,14 @@ async function cmdExport(file: string): Promise<void> {
 }
 
 async function cmdImport(file: string, force: boolean): Promise<void> {
-  const backend = new FileCustodyBackend()
+  const backend = defaultCustodyBackend()
   if ((await backend.load()) && !force) {
     throw new Error(`custody already exists at ${backend.describe()} - use --force to replace it`)
   }
   const pass = await exportPassphrase(false)
   const secrets = importBundle(await readFile(file, 'utf8'), pass)
   await backend.save(secrets)
-  console.log(`restored custody for ${secrets.genesisDid} -> ${backend.describe()} (0600)`)
+  console.log(`restored custody for ${secrets.genesisDid} -> ${backend.describe()}`)
 }
 
 async function cmdRotate(): Promise<void> {
