@@ -43,6 +43,7 @@ import {
   exportBundle,
   FileCustodyBackend,
   importBundle,
+  KeychainCustodyBackend,
 } from '../client/custody.ts'
 import {
   AUTH_PREIMAGE_PREFIX,
@@ -1431,12 +1432,13 @@ const checkCustody: CheckFn = async ctx => {
   return verdict(problems)
 }
 
-/** SN-101 - custody writes secrets only to a 0600 file outside any
- *  committable path. */
+/** SN-101 - custody writes secrets only to the OS keychain or a `0600` file
+ *  outside any committable path. Both permitted homes are exercised: the file
+ *  directly, and the keychain backend through an injected store, because a
+ *  conformance run must not write to the operator's real login keychain and
+ *  tool detection is not portable. */
 const checkInitCustody: CheckFn = async () => {
   const problems: string[] = []
-  const dir = trackTmpDir(mkdtempSync(join(tmpdir(), 'signet-check-custody-')))
-  const backend = new FileCustodyBackend(dir)
   const id = generateIdentity()
   const secrets: CustodySecrets = {
     version: 1,
@@ -1446,6 +1448,10 @@ const checkInitCustody: CheckFn = async () => {
     attestations: [],
     manifestSeqs: {},
   }
+
+  // File half: one owner-only file, inside the state dir, holding both secrets.
+  const dir = trackTmpDir(mkdtempSync(join(tmpdir(), 'signet-check-custody-')))
+  const backend = new FileCustodyBackend(dir)
   await backend.save(secrets)
   const files = readdirSync(dir)
   if (files.length !== 1 || files[0] !== 'custody.json') {
@@ -1458,6 +1464,37 @@ const checkInitCustody: CheckFn = async () => {
     problems.push('custody file does not hold both secrets')
   }
   if (!backend.path.startsWith(dir)) problems.push('custody file lives outside the state dir')
+
+  // Keychain half: the item holds the document and no plaintext file is left.
+  const kcDir = trackTmpDir(mkdtempSync(join(tmpdir(), 'signet-check-custody-')))
+  const items = new Map<string, string>()
+  const keychain = new KeychainCustodyBackend(
+    {
+      name: 'check-keychain',
+      read: account => items.get(account) ?? null,
+      write: (account, secret) => {
+        items.set(account, secret)
+      },
+    },
+    new FileCustodyBackend(kcDir),
+  )
+  await keychain.save(secrets)
+  if (readdirSync(kcDir).length !== 0) {
+    problems.push('keychain custody left plaintext files in the state dir')
+  }
+  const item = items.get(keychain.account)
+  if (item === undefined) {
+    problems.push('keychain custody stored no item')
+  } else {
+    const held = JSON.parse(item) as Record<string, unknown>
+    if (held.passphrase !== CHECK_PASSPHRASE || typeof held.pkcs8 !== 'string') {
+      problems.push('the keychain item does not hold both secrets')
+    }
+  }
+  if (!keychain.describe().startsWith('check-keychain')) {
+    problems.push('the keychain backend does not report its store')
+  }
+
   return verdict(problems)
 }
 
