@@ -65,6 +65,39 @@ bun run type-check    # tsc --noEmit
 bunx biome ci         # lint + format check
 ```
 
+## Keychain smoke test
+
+The unit tests drive the keychain drivers with fake tools. Run this once on
+each real platform. Stop at the first step that does not print the stated
+result.
+
+1. The OS tool is on PATH: `command -v security` (macOS) or
+   `command -v secret-tool` (Linux).
+2. Use a scratch home, so real custody is not touched:
+
+   ```bash
+   export SIGNET_HOME=$(mktemp -d)
+   ACCT=$(printf %s "$SIGNET_HOME" | shasum -a 256 | cut -d' ' -f1)  # sha256sum on Linux
+   ```
+
+3. `bun run bin/signet.ts init` - the `custody:` line names
+   `macos-keychain` or `libsecret`, not a file path.
+4. `test -e "$SIGNET_HOME/custody.json"` finds nothing.
+5. The item is there:
+   - macOS: `security find-generic-password -s signet -a "$ACCT" >/dev/null`
+     exits 0.
+   - Linux: `secret-tool lookup service signet account "$ACCT" >/dev/null`
+     exits 0.
+6. A read works: `SIGNET_EXPORT_PASSPHRASE=smoke bun run bin/signet.ts export /tmp/smoke.json` writes the bundle.
+7. A second `init` refuses with `custody already exists` and exit code 1.
+8. Delete the item, then `init` succeeds again:
+   - macOS: `security delete-generic-password -s signet -a "$ACCT"`
+   - Linux: `secret-tool clear service signet account "$ACCT"`
+9. Clean up: `rm -rf "$SIGNET_HOME" /tmp/smoke.json`.
+
+A locked keychain or a missing D-Bus session shows up here first, as an
+`OS keychain read failed` or `write failed` error.
+
 ## Two ways to consume a signet
 
 **Bring your own harness.** Any MCP-capable agent (Devin, Cursor, Codex,
