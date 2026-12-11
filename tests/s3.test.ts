@@ -8,7 +8,8 @@
  * case, plus the exists() fallback in both directions. put() and delete() are
  * checked on what they send to the client, and on the error they let through.
  * list() is checked on an empty page, on a truncated page that needs the
- * continuation token, and on a truncated page that carries no token.
+ * continuation token, on a truncated page that carries no token, and on a
+ * page cap that stops a bucket which never stops truncating.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -231,5 +232,25 @@ describe('list()', () => {
     ])
     expect(await store.list('ns/x')).toEqual(['ns/x/a'])
     expect(calls.length).toBe(1)
+  })
+
+  test('a page that always truncates fails after 1000 pages', async () => {
+    let calls = 0
+    const client = {
+      list: async () => {
+        calls++
+        // The store must stop on its own; this guard keeps a regression from
+        // hanging the suite forever.
+        if (calls > 1000) throw new Error('list() went past the page cap')
+        return {
+          contents: [{ key: `ns/x/${calls}` }],
+          isTruncated: true,
+          nextContinuationToken: `tok-${calls}`,
+        }
+      },
+    } as unknown as Bun.S3Client
+    const store = new S3BlobStore(settings, client)
+    await expect(store.list('ns/x')).rejects.toThrow('exceeded 1000 pages')
+    expect(calls).toBe(1000)
   })
 })
