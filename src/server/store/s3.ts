@@ -36,13 +36,15 @@ export class S3BlobStore implements BlobStore {
       throw new Error('STORE=s3 requires S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY')
     }
     this.bucket = s.bucket
-    this.client = client ?? new Bun.S3Client({
-      accessKeyId: s.accessKeyId,
-      secretAccessKey: s.secretAccessKey,
-      bucket: s.bucket,
-      region: s.region || 'auto',
-      endpoint: s.endpoint || undefined,
-    })
+    this.client =
+      client ??
+      new Bun.S3Client({
+        accessKeyId: s.accessKeyId,
+        secretAccessKey: s.secretAccessKey,
+        bucket: s.bucket,
+        region: s.region || 'auto',
+        endpoint: s.endpoint || undefined,
+      })
   }
 
   async get(path: string): Promise<Uint8Array | null> {
