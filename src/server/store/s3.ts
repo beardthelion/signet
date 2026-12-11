@@ -25,13 +25,18 @@ export class S3BlobStore implements BlobStore {
   private readonly client: Bun.S3Client
   private readonly bucket: string
 
-  constructor(s: S3Settings) {
+  /**
+   * `client` is a test seam: the suite drives get()'s error classification
+   * with a fake, so no test needs a bucket or a socket. Production callers
+   * pass settings only.
+   */
+  constructor(s: S3Settings, client?: Bun.S3Client) {
     if (!s.bucket) throw new Error('STORE=s3 requires S3_BUCKET')
     if (!s.accessKeyId || !s.secretAccessKey) {
       throw new Error('STORE=s3 requires S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY')
     }
     this.bucket = s.bucket
-    this.client = new Bun.S3Client({
+    this.client = client ?? new Bun.S3Client({
       accessKeyId: s.accessKeyId,
       secretAccessKey: s.secretAccessKey,
       bucket: s.bucket,
