@@ -42,6 +42,25 @@ bun run bin/signet.ts mcp
 bun run bin/signet-check.ts --target http://localhost:8080
 ```
 
+## S3 store
+
+Set `STORE=s3` to keep state in an S3-compatible bucket (Tigris, R2, AWS S3,
+minio). Use a private bucket. The store holds ciphertext only, but a public
+bucket still shows sizes and hashes.
+
+```bash
+export STORE=s3
+export S3_BUCKET=signets            # required
+export S3_ACCESS_KEY_ID=...         # required
+export S3_SECRET_ACCESS_KEY=...     # required
+export S3_REGION=auto               # optional, default "auto"
+export S3_ENDPOINT=https://...      # optional; set it for R2, Tigris, minio
+bun run bin/signet.ts serve
+```
+
+The server refuses to start when the bucket or either key is missing. Set
+`S3_ENDPOINT` when the provider is not AWS.
+
 ## Posture
 
 - The server is crypto-blind: it stores ciphertext, entry keys, sizes, and
