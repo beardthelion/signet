@@ -26,9 +26,9 @@ export class S3BlobStore implements BlobStore {
   private readonly bucket: string
 
   /**
-   * `client` is a test seam: the suite drives get()'s error classification
-   * with a fake, so no test needs a bucket or a socket. Production callers
-   * pass settings only.
+   * `client` is a test seam: the suite drives get(), put(), delete() and
+   * list() with a fake, so no test needs a bucket or a socket. Production
+   * callers pass settings only.
    */
   constructor(s: S3Settings, client?: Bun.S3Client) {
     if (!s.bucket) throw new Error('STORE=s3 requires S3_BUCKET')
