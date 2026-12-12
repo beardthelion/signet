@@ -117,6 +117,9 @@ result.
 A locked keychain or a missing D-Bus session shows up here first, as an
 `OS keychain read failed` or `write failed` error.
 
+CI runs these steps on macOS and on Linux with a D-Bus session
+(`.github/workflows/keychain-smoke.yml`).
+
 ## Two ways to consume a signet
 
 **Bring your own harness.** Any MCP-capable agent (Devin, Cursor, Codex,

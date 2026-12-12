@@ -1,0 +1,36 @@
+name: keychain-smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  keychain-smoke:
+    name: keychain smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      # Linux has no keychain out of the box. gnome-keyring is the Secret
+      # Service daemon; libsecret-tools ships `secret-tool`; dbus-daemon ships
+      # `dbus-run-session`. dbus-x11 supplies `dbus-launch` for gnome-keyring.
+      - name: Install Linux Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus dbus-daemon dbus-x11 gnome-keyring libsecret-tools
+      - name: Run the README smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/keychain-smoke.sh
+      # dbus-run-session gives the script a D-Bus session bus. The script starts
+      # gnome-keyring on that bus before it touches custody.
+      - name: Run the README smoke test (Linux, D-Bus session)
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- bash .github/scripts/keychain-smoke.sh
