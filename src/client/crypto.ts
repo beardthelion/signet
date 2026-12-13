@@ -7,7 +7,7 @@
  * it cannot read a signet even if it wants to, and nothing under src/server/
  * is permitted to help it try.
  *
- * Crypto choices (native node:crypto, zero dependencies, runs in Bun/Node):
+ * Crypto choices (native node:crypto, zero dependencies, runs on Bun only):
  *   - Key derivation: scrypt(passphrase, salt = sha256("signet:" +
  *     namespace), 32, {N: 2^15, r: 8, p: 1}) (SN-031). The namespace-bound
  *     salt makes derivation deterministic and stateless - there is no salt
