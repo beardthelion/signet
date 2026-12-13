@@ -10,6 +10,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Node fails with the Bun message
+        run: |
+          for cli in signet signet-check; do
+            code=0
+            out=$(node "bin/$cli.js" 2>&1) || code=$?
+            if [ "$code" -ne 1 ]; then
+              echo "$cli under Node: exit $code, expected 1"
+              echo "$out"
+              exit 1
+            fi
+            case "$out" in
+              *"signet requires Bun, not Node."*) ;;
+              *)
+                echo "$cli under Node: no Bun message"
+                echo "$out"
+                exit 1
+                ;;
+            esac
+            echo "$cli under Node: ok"
+          done
       - uses: oven-sh/setup-bun@v2
       - run: bun install
       - run: bunx biome ci
