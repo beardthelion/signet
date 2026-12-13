@@ -5,12 +5,11 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "bun": ">=1.2.0",
-    "node": ">=20.0.0"
+    "bun": ">=1.2.0"
   },
   "bin": {
-    "signet": "bin/signet.ts",
-    "signet-check": "bin/signet-check.ts"
+    "signet": "bin/signet.js",
+    "signet-check": "bin/signet-check.js"
   },
   "files": [
     "bin",
