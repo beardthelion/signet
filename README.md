@@ -22,6 +22,8 @@ never read. Switching harnesses stops meaning starting over.
 
 ## Quickstart
 
+signet needs Bun 1.2 or newer. Node cannot run it.
+
 ```bash
 bun install
 
