@@ -31,7 +31,9 @@ jobs:
             echo "$cli under Node: ok"
           done
       - uses: oven-sh/setup-bun@v2
-      - run: bun install
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
       - run: bunx biome ci
       - run: bun run type-check
       - run: bun test
