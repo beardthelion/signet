@@ -13,7 +13,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -53,6 +53,19 @@ describe('registry agreement', () => {
     for (const name of Object.keys(checks)) {
       expect(names.has(name), `unregistered check ${name}`).toBe(true)
     }
+  })
+
+  // SPEC §8: the registry and the document MUST stay in sync. The same
+  // section exempts SN-103: it is a documentation requirement with no
+  // wire-observable behavior, so it is absent from the registry on purpose.
+  test('clause ids in SPEC.md and clauses.json match', () => {
+    const spec = readFileSync(join(REPO, 'spec/SPEC.md'), 'utf8')
+    const inSpec = [...new Set(spec.match(/SN-[0-9]{3}/g) ?? [])].sort()
+    const inRegistry = loadRegistry()
+      .clauses.map(c => c.id)
+      .sort()
+    expect(inSpec.filter(id => !inRegistry.includes(id))).toEqual(['SN-103'])
+    expect(inRegistry.filter(id => !inSpec.includes(id))).toEqual([])
   })
 })
 
