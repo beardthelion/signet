@@ -37,3 +37,14 @@ jobs:
       - run: bunx biome ci
       - run: bun run type-check
       - run: bun test
+      - name: Write the conformance report
+        if: always()
+        run: bun bin/signet-check.js --target local > conformance-report.json
+      - name: Upload the conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: conformance-report.json
+          if-no-files-found: error
+          retention-days: 90
