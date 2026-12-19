@@ -88,7 +88,24 @@ will hit the same lockout until it is reset.
 ## Rotation aftermath
 
 `signet rotate` moves signing authority to a new DID via a published
-attestation chain. Old devices' custody still works: they verify the
-chain server-side. But a custody backup taken before rotation does not
-contain the newest chain; import it, then pull once so the fresh
-attestations land in custody before exporting a new backup.
+attestation chain. Only the last DID in the chain has manifest authority.
+The server refuses wire requests from every older key, and clients accept
+only manifests signed by the terminal DID. `signet rotate` signs the
+manifest it publishes with the new key, and saves the new key and the
+extended chain in the custody of the device that ran the command.
+
+Old devices' custody stops working. Their key is rotated out, and they
+hold no copy of the new key. Their pull, push, and rotate now fail with
+an integrity error.
+
+To bring an old device back:
+
+1. On the device that ran `signet rotate`, run
+   `signet export <bundle>`.
+2. On the old device, run `signet import <bundle> --force`.
+3. Pull once so the entries and the manifest seq land in the new custody.
+
+A custody backup taken before rotation also stops working for the same
+reason: it carries the old key and no new chain. Discard it and import a
+bundle exported after the rotation. Export a new backup after every
+rotation so the bundle carries the current key and chain.
