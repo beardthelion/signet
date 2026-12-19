@@ -62,7 +62,7 @@ subverted, and the holder keeps the passphrase and signing key secret.
   manifest before decryption (`fetchEntry` in `src/client/client.ts`).
 - Each signet carries `identity/manifest.json`, signed by the holder with
   Ed25519 (SN-040). On read and write, the client checks the signature
-  against an authorized DID, the genesis DID, the manifest sequence floor,
+  against the authorized DID, the genesis DID, the manifest sequence floor,
   and that a manifest re-presented at the same sequence is byte-identical
   (SN-041). It also rejects a namespace whose unsigned hashes view disagrees
   with the signed manifest.
@@ -148,15 +148,15 @@ Signing-key rotation replaces the signing key only. It does not derive a new
 encryption key and does not re-encrypt existing entries (SN-050 to SN-053,
 SN-031).
 
-### A leaked old signing key can still sign manifests
+### Rotation retires the old manifest signing key
 
 SN-052 removes wire authority from every key except the terminal DID of the
-chain. Client manifest verification is wider: `authorizedDids()` in
-`src/client/client.ts` accepts the genesis DID plus every successor named in
-the chain. A manifest signed by a rotated-out key is accepted by a reader
-that holds that chain (for example, a manifest signed before rotation, or
-one signed later by a leaked old key). Rotation does not retire the old key
-from manifest trust until the chain changes that check.
+chain. Client manifest verification matches it: `authorizedDid()` in
+`src/client/client.ts` accepts the genesis DID while no rotation chain is
+present, and only the chain's terminal DID once a chain exists. A manifest
+signed by a rotated-out key fails verification (SN-041). `rotate()` signs
+the manifest it publishes with the successor key, so the holder's next
+client can verify it.
 
 ### The store can deny, delay, roll back within limits, and hide
 

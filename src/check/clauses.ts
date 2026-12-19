@@ -801,7 +801,7 @@ const checkManifestRollback: CheckFn = async ctx => {
 const checkRotationRecord: CheckFn = async ctx => {
   const problems: string[] = []
   const s = await ctx.provision()
-  const { attestation, successor, seq } = await s.client.rotate()
+  const { attestation, successor, seq, chain } = await s.client.rotate()
   if (seq !== 1 || attestation.seq !== 1) problems.push('first rotation is not seq 1')
   if (attestation.genesisDid !== s.identity.did || attestation.newDid !== successor.did) {
     problems.push('attestation does not name genesis -> successor')
@@ -812,7 +812,17 @@ const checkRotationRecord: CheckFn = async ctx => {
   if (!('identity/rotations/1.json' in hashes)) {
     problems.push('no identity/rotations/1.json entry was recorded')
   }
-  const pulled = await s.client.pull()
+  // After rotation only the successor key verifies the manifest.
+  const next = new SignetClient({
+    url: ctx.target.url,
+    fetchFn: ctx.target.clientFetch,
+    identity: successor,
+    genesisDid: s.identity.did,
+    attestations: chain,
+    passphrase: CHECK_PASSPHRASE,
+    lastSeq: s.client.manifestSeq,
+  })
+  const pulled = await next.pull()
   const stored = pulled.entries['identity/rotations/1.json']
   if (stored !== `${canonicalJson(attestation)}\n`) {
     problems.push('recorded rotation entry does not match the attestation')

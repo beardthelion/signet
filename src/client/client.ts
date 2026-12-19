@@ -283,17 +283,15 @@ export class SignetClient {
   }
 
   /**
-   * The DIDs allowed to have signed an integrity manifest: the genesis DID
-   * plus every successor named by the presented rotation chain. Wire auth is
-   * stricter - the server authorizes only the chain's terminal DID (SN-052) -
-   * but a manifest signed while an earlier key still held authority stays
-   * valid after rotation, so the check here is "a key that held authority",
-   * not "the current key".
+   * The one DID allowed to have signed an integrity manifest: the genesis DID
+   * while no rotation chain is present, else the chain's terminal DID. This
+   * matches wire auth (SN-052): every earlier key, including the genesis key,
+   * loses authority at rotation, so a rotated-out key cannot sign a manifest
+   * this client accepts (SN-041).
    */
-  private authorizedDids(): Set<string> {
-    const s = new Set<string>([this.genesisDid])
-    for (const att of this.attestations) s.add(att.newDid)
-    return s
+  private authorizedDid(): string {
+    const last = this.attestations[this.attestations.length - 1]
+    return last ? last.newDid : this.genesisDid
   }
 
   // ─── Transport ────────────────────────────────────────────────────────
@@ -484,9 +482,9 @@ export class SignetClient {
     if (signed.manifest.genesisDid !== this.genesisDid) {
       throw new SignetIntegrityError('signet: manifest names a different genesis DID')
     }
-    if (!this.authorizedDids().has(signed.did)) {
+    if (signed.did !== this.authorizedDid()) {
       throw new SignetIntegrityError(
-        `signet: manifest signed by ${signed.did}, which held no authority for this signet`,
+        `signet: manifest signed by ${signed.did}, which is not the authorized key for this signet`,
       )
     }
     // The signature is verified over the canonical form of the RAW manifest
@@ -523,7 +521,8 @@ export class SignetClient {
   private signManifest(
     entries: Record<string, string>,
     seq: number,
-    tombstones?: Record<string, number>,
+    tombstones: Record<string, number> | undefined,
+    signer: Identity,
   ): { plaintext: string; canonical: string } {
     const manifest = {
       seq,
@@ -534,8 +533,8 @@ export class SignetClient {
     }
     const signed: SignedManifest = {
       manifest,
-      did: this.identity.did,
-      sig: signMessage(this.identity.privateKey, canonicalJson(manifest)),
+      did: signer.did,
+      sig: signMessage(signer.privateKey, canonicalJson(manifest)),
     }
     return { plaintext: canonicalJson(signed), canonical: canonicalJson(manifest) }
   }
@@ -588,8 +587,13 @@ export class SignetClient {
    */
   async push(
     entries: Record<string, string>,
-    opts?: { deletions?: string[] },
+    opts?: {
+      deletions?: string[]
+      /** Sign the new manifest with this key instead of the active identity. */
+      signer?: Identity
+    },
   ): Promise<PushResult> {
+    const manifestSigner = opts?.signer ?? this.identity
     // Strip the client-managed key before scanning/uploading user content.
     const userEntries = Object.fromEntries(
       Object.entries(entries).filter(([k]) => k !== MANIFEST_ENTRY_KEY),
@@ -700,6 +704,7 @@ export class SignetClient {
         nextHashes,
         seq,
         tombstones,
+        manifestSigner,
       )
       toUpload[MANIFEST_ENTRY_KEY] = encryptEntry(
         this.encKey,
@@ -736,7 +741,7 @@ export class SignetClient {
         // optimistically, so the SN-041 same-seq pin must not record them.
         const repaired: Record<string, string> = { ...nextHashes }
         for (const s of skipped) delete repaired[s.key]
-        const fix = this.signManifest(repaired, seq, tombstones)
+        const fix = this.signManifest(repaired, seq, tombstones, manifestSigner)
         const fixRes = await this.request('PUT', this.endpoint(), {
           body: {
             ...(typeof result.base === 'string' ? { base: result.base } : {}),
@@ -937,7 +942,13 @@ export class SignetClient {
       seq,
       prevHash,
     })
-    await this.push({ [`identity/rotations/${seq}.json`]: `${canonicalJson(attestation)}\n` })
+    // Sign the manifest this rotation publishes with the successor key: once
+    // the chain names the successor, the retired key no longer verifies
+    // manifests, so the holder's next client must find a terminal-signed one.
+    await this.push(
+      { [`identity/rotations/${seq}.json`]: `${canonicalJson(attestation)}\n` },
+      { signer: successor },
+    )
     return { attestation, successor, seq, chain: [...this.attestations, attestation] }
   }
 }

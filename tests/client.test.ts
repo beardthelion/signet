@@ -705,24 +705,66 @@ describe('rotation (SN-050..053)', () => {
     }
     expect(verifyDidSignature(genesis.did, canonicalJson(body), attestation.sig)).toBe(true)
 
-    // The recorded entry landed in the signet.
-    const out = await client.pull()
-    expect(out.entries['identity/rotations/1.json']).toContain(successor.did)
-
     // A successor client authenticates by presenting the chain, and the
-    // namespace stays bound to the genesis DID (SN-053).
+    // namespace stays bound to the genesis DID (SN-053). The rotation entry
+    // is readable with the successor: the manifest is signed by that key.
     const next = clientFor(stub, successor, {
       genesisDid: genesis.did,
       attestations: chain,
       lastSeq: client.manifestSeq,
     })
     expect(next.namespace).toBe(client.namespace)
+    const out = await next.pull()
+    expect(out.entries['identity/rotations/1.json']).toContain(successor.did)
+    // The rotated-out genesis key cannot verify the new manifest.
+    await expect(client.pull()).rejects.toThrow(SignetIntegrityError)
+
     const r = await next.push({ 'memory/b.md': 'after rotation\n' })
     // The successor's push publishes the next manifest seq.
     expect(r.seq).toBe(client.manifestSeq + 1)
     const pulled = await next.pull()
     expect(pulled.entries['memory/a.md']).toBe('v1\n')
     expect(pulled.entries['memory/b.md']).toBe('after rotation\n')
+  })
+})
+
+describe('rotation retires the manifest signing key (SN-041/SN-052)', () => {
+  test('a manifest signed by a rotated-out key is rejected', async () => {
+    const stub = makeStub()
+    const genesis = generateIdentity()
+    const ns = namespaceFor(genesis.did)
+    const client = clientFor(stub, genesis)
+    await client.push({ 'memory/a.md': 'v1\n' })
+    const { successor, chain } = await client.rotate()
+    const next = clientFor(stub, successor, {
+      genesisDid: genesis.did,
+      attestations: chain,
+      lastSeq: client.manifestSeq,
+    })
+    const before = await next.pull()
+    expect(before.entries['memory/a.md']).toBe('v1\n')
+
+    // Forge a higher-seq manifest signed by the genesis key that rotation
+    // retired. Its signature is valid, its signer no longer holds authority.
+    const forged = {
+      seq: before.seq + 1,
+      specVersion: SPEC_VERSION,
+      genesisDid: genesis.did,
+      entries: {},
+    }
+    const forgedDoc = canonicalJson({
+      manifest: forged,
+      did: genesis.did,
+      sig: signMessage(genesis.privateKey, canonicalJson(forged)),
+    })
+    const encKey = deriveKey(PASS, ns)
+    const blob = encryptEntry(encKey, MANIFEST_ENTRY_KEY, forgedDoc)
+    const hash = ciphertextHash(blob)
+    stub.blobs.set(`${ns}|${hash}`, Buffer.from(blob, 'base64'))
+    stub.repointEntry(ns, MANIFEST_ENTRY_KEY, hash)
+
+    await expect(next.pull()).rejects.toThrow(SignetIntegrityError)
+    await expect(next.push({ 'memory/b.md': 'x\n' })).rejects.toThrow(SignetIntegrityError)
   })
 })
 

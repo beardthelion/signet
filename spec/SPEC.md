@@ -173,9 +173,9 @@ total loss by design; there is no recovery path in this version.
   JSON of `manifest`. The manifest's own entry key is never listed in
   `entries`; a self-referential hash cannot exist.
 - **SN-041.** A consumer MUST verify the manifest signature against the
-  authorized keys (genesis or any key a valid rotation chain authorized when
-  the manifest was signed) and MUST reject a `seq` lower than the last
-  verified `seq`. A manifest re-presented at the SAME `seq` MUST be
+  authorized key (the genesis DID while no rotation chain is present, or the
+  terminal DID of the valid rotation chain) and MUST reject a `seq` lower than
+  the last verified `seq`. A manifest re-presented at the SAME `seq` MUST be
   byte-identical to the manifest already verified at that `seq`; equal seq
   with different bytes is a replacement and MUST fail closed, as MUST a
   tampered, unsigned, or rolled-back manifest.
