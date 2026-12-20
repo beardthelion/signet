@@ -25,6 +25,7 @@ import {
   SignetEntryMissing,
   SignetHttpError,
   SignetIntegrityError,
+  SignetPolicyError,
   SignetSkippedError,
   sessionEntryKey,
 } from '../src/client/client.ts'
@@ -382,8 +383,6 @@ describe('init + push/pull round-trip', () => {
     const entries = {
       'memory/MEMORY.md': '---\ntype: note\nprovenance: test\n---\nremember this\n',
       'config/settings.json': '{"model":"m"}\n',
-      'grants/g1.json':
-        '{"id":"g1","action":"fs.read","scope":"src/**","granted_by":"me","granted_at":"t"}\n',
       [sessionEntryKey('demo', 1)]: '{"role":"user","text":"hi"}\n',
       [sessionEntryKey('demo', 2)]: '{"role":"agent","text":"ok"}\n',
     }
@@ -391,16 +390,28 @@ describe('init + push/pull round-trip', () => {
     expect(pushed.seq).toBe(2)
     expect(pushed.uploaded).toContain(MANIFEST_ENTRY_KEY)
 
+    // Grants enter only through the dedicated record path (SN-062).
+    const grant = {
+      id: 'g1',
+      action: 'fs.read' as const,
+      scope: 'src/**',
+      granted_by: 'me',
+      granted_at: 't',
+    }
+    const recorded = await client.recordGrant(grant)
+    expect(recorded.seq).toBe(3)
+
     const out = await client.pull()
     for (const [k, v] of Object.entries(entries)) expect(out.entries[k]).toBe(v)
+    expect(JSON.parse(out.entries['grants/g1.json']!)).toEqual(grant)
     // The manifest names every entry's ciphertext hash but not its own.
     const manifest = JSON.parse(out.entries[MANIFEST_ENTRY_KEY]!) as {
       manifest: { seq: number; entries: Record<string, string>; specVersion: string }
     }
-    expect(manifest.manifest.seq).toBe(2)
+    expect(manifest.manifest.seq).toBe(3)
     expect(manifest.manifest.specVersion).toBe(SPEC_VERSION)
     expect(Object.keys(manifest.manifest.entries).sort()).toEqual(
-      [...Object.keys(entries), 'identity/did.json'].sort(),
+      [...Object.keys(entries), 'grants/g1.json', 'identity/did.json'].sort(),
     )
     expect(manifest.manifest.entries[MANIFEST_ENTRY_KEY]).toBeUndefined()
   })
@@ -420,6 +431,75 @@ describe('init + push/pull round-trip', () => {
     const stub = makeStub()
     const client = clientFor(stub, generateIdentity())
     await expect(client.push({ 'secrets/x.pem': 'nope' })).rejects.toThrow(/invalid entry key/)
+  })
+})
+
+describe('grant and config policy on direct push (SN-061/SN-062/SN-070)', () => {
+  test('a direct push with a denylisted config key fails before any request', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    for (const key of [
+      'config/permissions.json',
+      'config/ui/sandbox.json',
+      'config/exec-policy.json',
+      'config/trust.list',
+    ]) {
+      await expect(client.push({ [key]: '{}' })).rejects.toThrow(SignetPolicyError)
+      await expect(client.push({ [key]: '{}' })).rejects.toThrow(/SN-070/)
+    }
+    expect(stub.requests()).toEqual([])
+  })
+
+  test('a direct push under grants/ fails before any request (SN-062)', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    const grant =
+      '{"id":"sneaky","action":"shell.exec","scope":"*","granted_by":"x","granted_at":"t"}\n'
+    await expect(client.push({ 'grants/sneaky.json': grant })).rejects.toThrow(SignetPolicyError)
+    await expect(client.push({ 'grants/sneaky.json': grant })).rejects.toThrow(/SN-062/)
+    expect(stub.requests()).toEqual([])
+  })
+
+  test('a direct deletion of a grant fails before any request (SN-062)', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    await expect(client.push({}, { deletions: ['grants/g1.json'] })).rejects.toThrow(
+      SignetPolicyError,
+    )
+    await expect(client.push({}, { deletions: ['grants/g1.json'] })).rejects.toThrow(/SN-062/)
+    expect(stub.requests()).toEqual([])
+  })
+
+  test('recordGrant rejects a malformed grant and writes a valid one', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    await expect(
+      client.recordGrant({
+        id: 'g1',
+        action: 'shell.read' as never,
+        scope: '*',
+        granted_by: 'me',
+        granted_at: 't',
+      }),
+    ).rejects.toThrow(SignetPolicyError)
+    await expect(
+      client.recordGrant({
+        id: 'a/b',
+        action: 'fs.read',
+        scope: '*',
+        granted_by: 'me',
+        granted_at: 't',
+      }),
+    ).rejects.toThrow(SignetPolicyError)
+    expect(stub.requests()).toEqual([])
+    const r = await client.recordGrant({
+      id: 'g1',
+      action: 'fs.read',
+      scope: '*',
+      granted_by: 'me',
+      granted_at: 't',
+    })
+    expect(r.uploaded).toContain('grants/g1.json')
   })
 })
 

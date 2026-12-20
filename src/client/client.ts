@@ -33,6 +33,9 @@
 
 import {
   EntryKey,
+  Grant,
+  isDeniedConfigKey,
+  isKeySegment,
   Manifest,
   type ManifestEntry,
   type RotationAttestation,
@@ -162,6 +165,14 @@ export class SignetIntegrityError extends Error {
   }
 }
 
+/** A write was refused by a grant or config rule (SN-061/062/070). */
+export class SignetPolicyError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SignetPolicyError'
+  }
+}
+
 /** A blob did not decrypt with this client's key or hash-check failed. */
 export class SignetDecryptError extends Error {
   constructor(
@@ -209,6 +220,21 @@ export class SignetTimeoutError extends Error {
     super(`signet: ${operation} got no answer within ${timeoutMs}ms`)
     this.name = 'SignetTimeoutError'
   }
+}
+
+/**
+ * The client-side grant/config policy (SN-061/062/070). Returns the refusal
+ * text, or null when the key is allowed through the direct push path.
+ */
+function pushPolicyRefusal(key: string, action: 'write' | 'delete'): string | null {
+  const section = key.split('/')[0]
+  if (section === 'grants') {
+    return `signet: refusing to ${action} "${key}": grants are records written only through recordGrant and are never applied automatically (SN-061/SN-062)`
+  }
+  if (action === 'write' && section === 'config' && isDeniedConfigKey(key)) {
+    return `signet: refusing to write "${key}": permission-affecting keys match the SN-070 denylist and must not be stored under config/`
+  }
+  return null
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000
@@ -581,11 +607,65 @@ export class SignetClient {
    * `identity/manifest.json` is client-managed: a caller-supplied entry under
    * that key is dropped and replaced by the manifest this push signs.
    *
+   * Grant and config rules are enforced here, before any request goes out, so
+   * a direct push cannot route around the MCP tools: no entry under `grants/`
+   * may be written or deleted (grants enter only through `recordGrant`, and
+   * they are records only; SN-061/SN-062), and no `config/` key matching the
+   * SN-070 denylist may be written (SN-070).
+   *
    * A push that changes nothing sends no PUT and does not burn a manifest
    * seq. A `skipped` response from the server is surfaced as a thrown
    * SignetSkippedError - never a silent drop (SN-081).
    */
   async push(
+    entries: Record<string, string>,
+    opts?: {
+      deletions?: string[]
+      /** Sign the new manifest with this key instead of the active identity. */
+      signer?: Identity
+    },
+  ): Promise<PushResult> {
+    for (const key of Object.keys(entries)) {
+      if (key === MANIFEST_ENTRY_KEY || !EntryKey.safeParse(key).success) continue
+      const refusal = pushPolicyRefusal(key, 'write')
+      if (refusal) throw new SignetPolicyError(refusal)
+    }
+    for (const key of opts?.deletions ?? []) {
+      if (key === MANIFEST_ENTRY_KEY) continue
+      const refusal = pushPolicyRefusal(key, 'delete')
+      if (refusal) throw new SignetPolicyError(refusal)
+    }
+    return this.pushUnchecked(entries, opts)
+  }
+
+  /**
+   * Record one holder-confirmed grant under `grants/<id>.json` (SN-060/062).
+   * This is the only client path that writes under `grants/`: the grant must
+   * parse against the SN-060 vocabulary and its id must form a single flat
+   * key segment. Recording stores a record only; nothing applies it (SN-061).
+   */
+  async recordGrant(grant: Grant): Promise<PushResult> {
+    const parsed = Grant.safeParse(grant)
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')
+      throw new SignetPolicyError(
+        `signet: refusing to record a malformed grant (SN-060): ${issues}`,
+      )
+    }
+    const id = parsed.data.id
+    if (!isKeySegment(id)) {
+      throw new SignetPolicyError(
+        `signet: refusing to record grant with id ${JSON.stringify(id)}: the id must be one key segment`,
+      )
+    }
+    const entryKey = `grants/${id}.json`
+    if (!EntryKey.safeParse(entryKey).success) {
+      throw new SignetPolicyError(`signet: refusing to record grant at invalid key ${entryKey}`)
+    }
+    return this.pushUnchecked({ [entryKey]: `${JSON.stringify(parsed.data, null, 2)}\n` })
+  }
+
+  private async pushUnchecked(
     entries: Record<string, string>,
     opts?: {
       deletions?: string[]

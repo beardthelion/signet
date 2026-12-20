@@ -8,15 +8,17 @@
  * store only ever sees ciphertext (SN-034), so recall/search/config_get and
  * grant_list all run locally over pulled plaintext.
  *
- * Three spec rules are enforced HERE, at the tool layer, because the MCP
- * surface is where a consuming model could route around them:
- *   - SN-062: signet_grant_record is the only write path for grants. `save`
- *     and `delete` refuse `grants/` keys outright, and `grantRecord` refuses
- *     any grant the holder has not explicitly confirmed. There is no tool that
- *     applies a grant to the harness - grants port as records (SN-061).
+ * Three spec rules are enforced at the tool layer, and the client push path
+ * now backs up the grant and config rules so no caller can route around them:
+ *   - SN-062: signet_grant_record is the only tool write path for grants.
+ *     `save` and `delete` refuse `grants/` keys outright, and `grantRecord`
+ *     refuses any grant the holder has not explicitly confirmed. The client
+ *     itself refuses direct pushes and deletions under `grants/`; grants enter
+ *     only through its recordGrant method. There is no tool that applies a
+ *     grant to the harness - grants port as records (SN-061).
  *   - SN-070: permission-affecting keys must not land under `config/` through
  *     any tool, so `save` applies the same isDeniedConfigKey check as
- *     `configSet`.
+ *     `configSet`. The client also refuses such keys on a direct push.
  *   - `identity/` entries are written by the client itself (did.json at init,
  *     rotations, the signed manifest); the tools refuse to write or delete
  *     under it rather than let a tool call clobber the signet's root of
@@ -56,6 +58,8 @@ export type ToolResult = { text: string; isError?: boolean }
  */
 export type SignetToolClient = {
   push(entries: Record<string, string>, opts?: { deletions?: string[] }): Promise<PushResult>
+  /** The only write path for grants (SN-062); validates the SN-060 record. */
+  recordGrant(grant: Grant): Promise<PushResult>
   pull(): Promise<PullResult>
   hashes(): Promise<Record<string, string>>
   readEntry(entryKey: string): Promise<string | null>
@@ -777,7 +781,7 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
         )
       }
       try {
-        const r = await client.push({ [entryKey]: `${JSON.stringify(parsed.data, null, 2)}\n` })
+        const r = await client.recordGrant(parsed.data)
         await sync()
         return ok(
           `recorded grant "${parsed.data.id}" at ${entryKey} (manifest seq ${r.seq}). This is a record only: no harness has applied it, and any consumer must re-confirm with the holder before honoring it (SN-061).`,

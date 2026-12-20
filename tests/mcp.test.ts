@@ -270,6 +270,7 @@ describe('signet tools over the real encrypted wire path', () => {
     const fake: SignetToolClient = {
       namespace: 'signet:did_key_x',
       push: () => Promise.reject(new Error('unused')),
+      recordGrant: () => Promise.reject(new Error('unused')),
       pull: () => Promise.resolve({ namespace: 'x', seq: 0, entries: {} }),
       hashes: () =>
         Promise.resolve({
@@ -789,6 +790,7 @@ describe('refusals and the stdout boundary', () => {
           'rate_limited',
         )
       },
+      recordGrant: () => Promise.reject(new Error('unused')),
       pull: () => Promise.resolve({ namespace: 'x', seq: 0, entries: {} }),
       hashes: () => Promise.resolve({}),
       readEntry: () => Promise.resolve(null),

@@ -96,9 +96,16 @@ subverted, and the holder keeps the passphrase and signing key secret.
   holder-confirmed grants (SN-062).
 - Permission-affecting keys (matching the SN-070 denylist) cannot be stored
   under `config/`.
-- In this repository, the MCP tools enforce those three rules: `save` and
-  `delete` refuse `grants/` and `identity/` keys and the config denylist
-  (`src/mcp/tools.ts`).
+- In this repository, the MCP tools enforce those rules: `save` and `delete`
+  refuse `grants/` and `identity/` keys and the config denylist
+  (`src/mcp/tools.ts`). The client push path enforces the grant and config
+  rules too: `SignetClient.push` refuses any write or deletion under
+  `grants/` and any denylisted `config/` key before it sends a request
+  (SN-062, SN-070). Grants enter only through `SignetClient.recordGrant`,
+  which requires a valid SN-060 record. A direct `signet push <dir>` or
+  another client therefore cannot bypass these rules. SN-061 remains a duty
+  of the consuming harness: the client stores grants as records and never
+  applies them.
 
 ### Bounds and store/response hygiene
 
@@ -206,9 +213,11 @@ unusual formats. It does not look at metadata. The caller can weaken it with
 
 The server sees only ciphertext and entry keys. It cannot tell whether an
 entry is a grant or a config key, so it cannot enforce SN-061, SN-062, or
-SN-070. In this repository the MCP tool layer enforces them. A direct
-`signet push <dir>` or another client can write any valid entry key under
-`config/` or `grants/`. The spec puts this duty on the consuming harness.
+SN-070. In this repository the MCP tool layer and the client push path
+enforce the grant and config write rules (SN-062, SN-070). A different
+client implementation can still write any valid entry key under `config/`
+or `grants/`, so the spec puts this duty on every client and the consuming
+harness.
 
 Stored content is data the model reads. Signet does not judge or sanitize
 entry content, so a prompt-injection payload saved in memory or a session is
