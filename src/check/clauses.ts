@@ -1545,6 +1545,70 @@ const checkExportImport: CheckFn = async () => {
   return verdict(problems)
 }
 
+/** SN-104 - re-key derives a new encryption key, re-encrypts every entry and
+ *  the manifest, and rotates the signing key in one publish. */
+const checkRekey: CheckFn = async ctx => {
+  const problems: string[] = []
+  const s = await ctx.provision()
+  await s.client.push({
+    'memory/rekey.md': 'rekey probe\n',
+    'config/settings.json': '{"model":"m"}\n',
+  })
+  const before = await s.client.pull()
+  const newPassphrase = 'signet-check rekey passphrase'
+  let result: Awaited<ReturnType<SignetClient['rekey']>>
+  try {
+    result = await s.client.rekey(newPassphrase)
+  } catch (err) {
+    problems.push(`re-key failed: ${(err as Error).message}`)
+    return verdict(problems)
+  }
+  if (result.seq !== before.seq + 1) {
+    problems.push(`re-key published seq ${result.seq}, expected ${before.seq + 1}`)
+  }
+  if (result.attestation.newDid !== result.successor.did) {
+    problems.push('re-key did not record a successor rotation attestation')
+  }
+  // The old passphrase must not read the re-keyed state.
+  const stale = new SignetClient({
+    url: ctx.target.url,
+    fetchFn: ctx.target.clientFetch,
+    identity: s.identity,
+    passphrase: CHECK_PASSPHRASE,
+  })
+  try {
+    await stale.pull()
+    problems.push('the old passphrase still decrypted the signet after re-key')
+  } catch {
+    // expected
+  }
+  // The new passphrase and successor chain read every entry back.
+  const fresh = new SignetClient({
+    url: ctx.target.url,
+    fetchFn: ctx.target.clientFetch,
+    identity: result.successor,
+    genesisDid: s.identity.did,
+    attestations: result.chain,
+    passphrase: newPassphrase,
+    lastSeq: result.seq,
+  })
+  try {
+    const out = await fresh.pull()
+    if (out.entries['memory/rekey.md'] !== 'rekey probe\n') {
+      problems.push('a memory entry did not survive the re-key')
+    }
+    if (out.entries['config/settings.json'] !== '{"model":"m"}\n') {
+      problems.push('a config entry did not survive the re-key')
+    }
+    if (!out.entries[`identity/rotations/${result.attestation.seq}.json`]) {
+      problems.push('the rotation attestation entry is missing after re-key')
+    }
+  } catch (err) {
+    problems.push(`pull under the new passphrase failed: ${(err as Error).message}`)
+  }
+  return verdict(problems)
+}
+
 // ─── Scanning + provenance (SN-110, SN-120) ─────────────────────────────
 
 /** SN-110 - every section is scanned for credential shapes before
@@ -1777,6 +1841,7 @@ export const checks: Record<string, CheckFn> = {
   checkCustody,
   checkInitCustody,
   checkExportImport,
+  checkRekey,
   checkSecretScan,
   checkProvenance,
   checkCliVectors,

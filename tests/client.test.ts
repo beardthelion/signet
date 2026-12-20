@@ -29,9 +29,10 @@ import {
   SignetSkippedError,
   sessionEntryKey,
 } from '../src/client/client.ts'
-import { ciphertextHash, deriveKey, encryptEntry } from '../src/client/crypto.ts'
+import { ciphertextHash, decryptEntry, deriveKey, encryptEntry } from '../src/client/crypto.ts'
 import { exportBundle, importBundle, loadCustody, saveCustody } from '../src/client/custody.ts'
 import {
+  attestationHash,
   canonicalJson,
   generateIdentity,
   type Identity,
@@ -338,6 +339,7 @@ function clientFor(
     attestations?: RotationAttestation[]
     lastSeq?: number
     rateLimitRetries?: number
+    passphrase?: string
   },
 ): SignetClient {
   return new SignetClient({
@@ -348,7 +350,7 @@ function clientFor(
     attestations: extra?.attestations,
     rateLimitRetries: extra?.rateLimitRetries,
     lastSeq: extra?.lastSeq,
-    passphrase: PASS,
+    passphrase: extra?.passphrase ?? PASS,
   })
 }
 
@@ -845,6 +847,143 @@ describe('rotation retires the manifest signing key (SN-041/SN-052)', () => {
 
     await expect(next.pull()).rejects.toThrow(SignetIntegrityError)
     await expect(next.push({ 'memory/b.md': 'x\n' })).rejects.toThrow(SignetIntegrityError)
+  })
+})
+
+describe('re-key (SN-104)', () => {
+  const NEW_PASS = 'new test passphrase'
+
+  test('re-encrypts every entry under the new key and rotates the manifest key', async () => {
+    const stub = makeStub()
+    const genesis = generateIdentity()
+    const client = clientFor(stub, genesis)
+    await client.init()
+    await client.push({
+      'memory/a.md': 'alpha\n',
+      'config/settings.json': '{"model":"m"}\n',
+      'memory/temp.md': 'bye\n',
+    })
+    await client.recordGrant({
+      id: 'g1',
+      action: 'fs.read',
+      scope: 'src/**',
+      granted_by: genesis.did,
+      granted_at: '2026-01-01T00:00:00Z',
+    })
+    await client.push({}, { deletions: ['memory/temp.md'] })
+    const ns = client.namespace
+    const before = await client.pull()
+    const oldKey = deriveKey(PASS, ns)
+
+    const r = await client.rekey(NEW_PASS)
+    expect(r.seq).toBe(before.seq + 1)
+    expect(r.attestation.seq).toBe(1)
+    expect(r.attestation.newDid).toBe(r.successor.did)
+    expect(r.rekeyed).toContain('memory/a.md')
+    expect(r.rekeyed).toContain('config/settings.json')
+    expect(r.rekeyed).toContain('grants/g1.json')
+    expect(r.rekeyed).toContain('identity/rotations/1.json')
+    expect(r.rekeyed).not.toContain('memory/temp.md')
+    expect(r.chainPublished).toBe(true)
+    expect(client.manifestSeq).toBe(r.seq)
+
+    // Every stored blob was re-encrypted: the old key decrypts none of them,
+    // and the new key decrypts all of them.
+    const newKey = deriveKey(NEW_PASS, ns)
+    const stored = stub.manifests.get(ns)!
+    expect(stored.size).toBeGreaterThan(0)
+    for (const [key, meta] of stored.entries()) {
+      const b64 = stub.blobs.get(`${ns}|${meta.hash}`)!.toString('base64')
+      expect(() => decryptEntry(oldKey, key, b64)).toThrow()
+      expect(() => decryptEntry(newKey, key, b64)).not.toThrow()
+    }
+
+    // A fresh client with the successor identity, chain, and new passphrase
+    // reads everything back. The manifest is signed by the successor, and
+    // the tombstone survived the re-key.
+    const fresh = clientFor(stub, r.successor, {
+      genesisDid: genesis.did,
+      attestations: r.chain,
+      passphrase: NEW_PASS,
+    })
+    const out = await fresh.pull()
+    expect(out.seq).toBe(r.seq)
+    expect(out.entries['memory/a.md']).toBe('alpha\n')
+    expect(out.entries['config/settings.json']).toBe('{"model":"m"}\n')
+    expect(out.entries['grants/g1.json']).toContain('"id": "g1"')
+    expect(out.entries['memory/temp.md']).toBeUndefined()
+    expect(out.entries['identity/rotations/1.json']).toBe(`${canonicalJson(r.attestation)}\n`)
+    const manifest = JSON.parse(out.entries[MANIFEST_ENTRY_KEY]!) as {
+      did: string
+      manifest: { seq: number; tombstones?: Record<string, number> }
+    }
+    expect(manifest.did).toBe(r.successor.did)
+    expect(manifest.manifest.seq).toBe(r.seq)
+    expect(manifest.manifest.tombstones?.['memory/temp.md']).toBe(before.seq)
+
+    // The old passphrase and old key cannot read the re-keyed state.
+    const stale = clientFor(stub, genesis)
+    await expect(stale.pull()).rejects.toThrow()
+
+    // The same client switched itself to the new key: a later push lands.
+    const pushed = await client.push({ 'memory/b.md': 'after re-key\n' })
+    expect(pushed.seq).toBe(r.seq + 1)
+    const after = await fresh.pull()
+    expect(after.entries['memory/b.md']).toBe('after re-key\n')
+  })
+
+  test('refuses a matching or empty passphrase and a missing signet', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const client = clientFor(stub, id)
+    await expect(client.rekey(PASS)).rejects.toThrow(/matches the current/)
+    await expect(client.rekey('   ')).rejects.toThrow(/must not be empty/)
+    expect(stub.requests()).toHaveLength(0)
+    await expect(client.rekey(NEW_PASS)).rejects.toThrow(/no signet/)
+  })
+
+  test('a stale base during re-key re-reads and re-encrypts the other write', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = clientFor(stub, id)
+    const b = clientFor(stub, id)
+    await a.push({ 'memory/a.md': 'from a\n' })
+    stub.tripNextPut(async () => {
+      await b.push({ 'memory/b.md': 'from b\n' })
+    })
+    const r = await a.rekey(NEW_PASS)
+    const fresh = clientFor(stub, r.successor, {
+      genesisDid: id.did,
+      attestations: r.chain,
+      passphrase: NEW_PASS,
+    })
+    const out = await fresh.pull()
+    expect(out.entries['memory/a.md']).toBe('from a\n')
+    expect(out.entries['memory/b.md']).toBe('from b\n')
+  })
+
+  test('re-key after a signing-key rotation extends the chain', async () => {
+    const stub = makeStub()
+    const genesis = generateIdentity()
+    const first = clientFor(stub, genesis)
+    await first.push({ 'memory/a.md': 'v1\n' })
+    const r1 = await first.rotate()
+    const next = clientFor(stub, r1.successor, {
+      genesisDid: genesis.did,
+      attestations: r1.chain,
+      lastSeq: first.manifestSeq,
+    })
+    const r2 = await next.rekey(NEW_PASS)
+    expect(r2.attestation.seq).toBe(2)
+    expect(r2.attestation.prevHash).toBe(attestationHash(r1.attestation))
+    expect(r2.chain).toHaveLength(2)
+    const fresh = clientFor(stub, r2.successor, {
+      genesisDid: genesis.did,
+      attestations: r2.chain,
+      passphrase: NEW_PASS,
+    })
+    const out = await fresh.pull()
+    expect(out.entries['memory/a.md']).toBe('v1\n')
   })
 })
 

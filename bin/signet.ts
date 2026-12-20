@@ -14,6 +14,7 @@
  *   signet export <file>        write an encrypted custody bundle (SN-102)
  *   signet import <file>        restore custody from a bundle [--force]
  *   signet rotate               rotate the signing key (SN-050)
+ *   signet rekey                re-encrypt all state under a new passphrase and rotate the signing key (SN-104)
  *   signet serve                run the store (lazy import)
  *   signet mcp                  run the stdio MCP server (lazy import)
  *
@@ -270,6 +271,59 @@ async function cmdRotate(): Promise<void> {
 }
 
 /**
+ * Re-key after a leaked passphrase (SN-104): re-encrypt every entry under a
+ * fresh generated passphrase, rotate the signing key, and save the new
+ * secrets in custody. A stale SIGNET_PASSPHRASE is refused because it would
+ * shadow the newly saved custody passphrase on the next command.
+ */
+async function cmdRekey(): Promise<void> {
+  if ((process.env.SIGNET_PASSPHRASE ?? '').trim() !== '') {
+    throw new Error(
+      'SIGNET_PASSPHRASE is set and would shadow the new custody passphrase; unset it before `signet rekey`',
+    )
+  }
+  const { client, secrets } = await makeClient()
+  const passphrase = generatePassphrase()
+  const r = await client.rekey(passphrase)
+  const updated: CustodySecrets = {
+    ...secrets,
+    passphrase: r.passphrase,
+    pkcs8: r.successor.pkcs8.toString('base64'),
+    attestations: r.chain,
+    manifestSeqs: { ...secrets.manifestSeqs, [client.namespace]: r.seq },
+  }
+  try {
+    await saveCustody(updated)
+  } catch (err) {
+    // The store already holds state only the new secrets can read. Print the
+    // custody document so the holder can save it by hand instead of losing
+    // the signet. This is the one place a secret goes to stderr, and only
+    // after a save failure.
+    console.error(
+      'warning: the signet is re-keyed on the server, but the new custody could not be saved locally.',
+    )
+    console.error('Save this custody JSON into your custody store now, or the signet is lost:')
+    console.error(JSON.stringify(updated))
+    throw new Error(`custody save failed after re-key: ${(err as Error).message}`)
+  }
+  const n = r.rekeyed.length
+  console.log(
+    `re-keyed ${client.namespace}: re-encrypted ${n} entr${n === 1 ? 'y' : 'ies'} -> manifest seq ${r.seq}`,
+  )
+  console.log(`rotated signing key: ${r.attestation.newDid} (rotation seq ${r.attestation.seq})`)
+  if (!r.chainPublished) {
+    console.log('note: the new signing key will be published on the next network request')
+  }
+  for (const s of r.skipped) {
+    console.error(`warning: server skipped ${s.key} (${s.reason}); it is not in the new manifest`)
+  }
+  console.log(`new passphrase (shown once - back it up now):\n\n  ${r.passphrase}\n`)
+  console.log(
+    'The old passphrase no longer decrypts the signet. Re-export now (`signet export <file>`) so backups and other devices carry the new secrets.',
+  )
+}
+
+/**
  * Mirror a foreign-harness transcript (SN-023 transcript.json member): the
  * vendor export verbatim as one member, plus a synthesized session.json
  * descriptor so the archive is lossless rather than converted. `<path>`
@@ -450,6 +504,9 @@ try {
     case 'rotate':
       await cmdRotate()
       break
+    case 'rekey':
+      await cmdRekey()
+      break
     case 'serve':
       // Lazy: the store is a separate unit and may not exist in every build.
       await import('../src/server/index.ts')
@@ -484,6 +541,7 @@ function usage(): never {
       '  signet export <file>     write an encrypted custody bundle\n' +
       '  signet import <file>     restore custody from a bundle [--force]\n' +
       '  signet rotate            rotate the signing key\n' +
+      '  signet rekey             re-encrypt all state under a new passphrase and rotate the signing key\n' +
       '  signet serve             run the signet store\n' +
       '  signet mcp               run the stdio MCP server',
   )

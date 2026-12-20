@@ -144,6 +144,26 @@ export type PushResult = {
   tombstoned: string[]
 }
 
+export type RekeyResult = {
+  namespace: string
+  /** The new passphrase. Save it in custody before anything else. */
+  passphrase: string
+  /** The new active signing identity. */
+  successor: Identity
+  /** The rotation attestation signed by the previous signing key. */
+  attestation: RotationAttestation
+  /** The full rotation chain, to present at /auth/verify. */
+  chain: RotationAttestation[]
+  /** The manifest seq this re-key published. */
+  seq: number
+  /** Entry keys re-encrypted under the new key (includes the attestation). */
+  rekeyed: string[]
+  /** Entries the store refused; they are not named in the new manifest. */
+  skipped: { key: string; reason: string }[]
+  /** False when the server has not yet stored the new rotation chain. */
+  chainPublished: boolean
+}
+
 /** A refusal from the server, carrying its error code and details verbatim. */
 export class SignetHttpError extends Error {
   constructor(
@@ -267,16 +287,18 @@ type VerifiedManifest = {
 
 export class SignetClient {
   private readonly url: string
-  private readonly identity: Identity
+  /** Active signing identity - replaced by rekey(). */
+  private identity: Identity
   private readonly genesisDid: string
-  private readonly attestations: RotationAttestation[]
+  /** Rotation chain - replaced by rekey(). */
+  private attestations: RotationAttestation[]
   private readonly scanMode: ScanMode
   private readonly onScanWarning?: (findings: Finding[]) => void
   private readonly timeoutMs: number
   private readonly rateLimitRetries: number
   private readonly fetchFn: typeof fetch
-  /** Derived once: the namespace is fixed for the life of this client. */
-  private readonly encKey: Buffer
+  /** Derived from the passphrase; replaced by rekey() (SN-031/104). */
+  private encKey: Buffer
   private token: { value: string; expiresAt: number } | null = null
   /** In-flight challenge/verify, so parallel requests share one auth round. */
   private authInflight: Promise<void> | null = null
@@ -1030,6 +1052,154 @@ export class SignetClient {
       { signer: successor },
     )
     return { attestation, successor, seq, chain: [...this.attestations, attestation] }
+  }
+
+  /**
+   * Re-key the signet (SN-104): re-encrypt every current entry and the
+   * integrity manifest under a key derived from `newPassphrase`, publish the
+   * next manifest signed by a fresh successor signing key, and present the
+   * extended rotation chain so the old signing key retires at the server.
+   *
+   * The whole state changes in one PUT built on the verified manifest's
+   * base, so the store never holds a manifest that mixes old-key and
+   * new-key blobs. A stale base (another writer committed first) re-reads
+   * and re-encrypts under the original key, bounded to 4 attempts. Any entry
+   * that fails to verify or decrypt fails the operation before any upload.
+   *
+   * On success this client switches itself to the new key and successor
+   * identity, so the caller can keep using it; the caller must still save
+   * the returned passphrase, successor key, and chain in custody.
+   */
+  async rekey(newPassphrase: string): Promise<RekeyResult> {
+    if (typeof newPassphrase !== 'string' || newPassphrase.trim() === '') {
+      throw new Error('signet: the new passphrase must not be empty')
+    }
+    const newKey = deriveKey(newPassphrase, this.namespace)
+    if (newKey.equals(this.encKey)) {
+      throw new Error('signet: the new passphrase matches the current one')
+    }
+    const successor = generateIdentity()
+    const rotSeq = this.attestations.length + 1
+    const prevHash =
+      rotSeq === 1
+        ? GENESIS_PREV_HASH
+        : attestationHash(this.attestations[this.attestations.length - 1]!)
+    const attestation = buildRotationAttestation({
+      genesisDid: this.genesisDid,
+      signer: this.identity.privateKey,
+      newDid: successor.did,
+      seq: rotSeq,
+      prevHash,
+    })
+    const attestationKey = `identity/rotations/${rotSeq}.json`
+    const attestationText = `${canonicalJson(attestation)}\n`
+
+    const maxAttempts = 4
+    for (let attempt = 1; ; attempt++) {
+      const remote = await this.remoteManifest()
+      if (!remote) throw new Error('signet: no signet in this namespace to re-key')
+      const hashes = await this.hashesView()
+      if (hashes === null) {
+        throw new SignetIntegrityError('signet: namespace has a manifest but no hashes view')
+      }
+      // Same fail-closed check as push: the unsigned hashes view must agree
+      // with the verified manifest before its hash is used as the base.
+      const oldEntries = remote.signed.manifest.entries
+      const viewKeys = Object.keys(hashes).filter(k => k !== MANIFEST_ENTRY_KEY)
+      if (
+        viewKeys.length !== Object.keys(oldEntries).length ||
+        viewKeys.some(k => !(k in oldEntries))
+      ) {
+        throw new SignetIntegrityError(
+          'signet: the unsigned hashes view disagrees with the verified integrity manifest',
+        )
+      }
+      if (Object.hasOwn(oldEntries, attestationKey)) {
+        throw new SignetIntegrityError(
+          `signet: the signet already holds ${attestationKey}; its rotation chain is ahead of this custody`,
+        )
+      }
+      // Decrypt every entry under the OLD key before anything is uploaded.
+      const plaintexts = await this.fetchEntries(oldEntries, Object.keys(oldEntries))
+      const nextEntries: Record<string, string> = {
+        ...plaintexts,
+        [attestationKey]: attestationText,
+      }
+      const nextHashes: Record<string, string> = {}
+      const toUpload: Record<string, string> = {}
+      for (const [entryKey, plaintext] of Object.entries(nextEntries)) {
+        const b64 = encryptEntry(newKey, entryKey, plaintext)
+        nextHashes[entryKey] = ciphertextHash(b64)
+        toUpload[entryKey] = b64
+      }
+      const nextSeq = remote.seq + 1
+      const tombstones = remote.signed.manifest.tombstones
+      const signedManifest = this.signManifest(nextHashes, nextSeq, tombstones, successor)
+      toUpload[MANIFEST_ENTRY_KEY] = encryptEntry(
+        newKey,
+        MANIFEST_ENTRY_KEY,
+        signedManifest.plaintext,
+      )
+
+      const res = await this.request('PUT', this.endpoint(), {
+        body: { base: manifestHash(hashes), entries: toUpload },
+      })
+      if (!res.ok) {
+        if (res.status === 409 && attempt < maxAttempts) continue
+        throw httpError(res)
+      }
+      const result = JSON.parse(res.raw) as {
+        base?: string
+        skipped?: { key: string; reason: string }[]
+      }
+      const skipped = result.skipped ?? []
+      let lastCanonical = signedManifest.canonical
+      if (skipped.length) {
+        // Publish a corrected manifest over the entries that actually landed,
+        // the same repair pushUnchecked does (SN-081).
+        const repaired: Record<string, string> = { ...nextHashes }
+        for (const s of skipped) delete repaired[s.key]
+        const fix = this.signManifest(repaired, nextSeq, tombstones, successor)
+        const fixRes = await this.request('PUT', this.endpoint(), {
+          body: {
+            ...(typeof result.base === 'string' ? { base: result.base } : {}),
+            entries: {
+              [MANIFEST_ENTRY_KEY]: encryptEntry(newKey, MANIFEST_ENTRY_KEY, fix.plaintext),
+            },
+          },
+        })
+        if (!fixRes.ok) throw httpError(fixRes)
+        lastCanonical = fix.canonical
+      }
+
+      // Switch this client to the new key before any further request. The
+      // old token belonged to the retired key, so drop it. Authenticating
+      // now presents the new chain, which retires the old signing key at the
+      // server (SN-052) before this call returns.
+      this.identity = successor
+      this.attestations = [...this.attestations, attestation]
+      this.encKey = newKey
+      this.lastSeq = nextSeq
+      this.lastManifestCanonical = lastCanonical
+      this.token = null
+      let chainPublished = true
+      try {
+        await this.authenticate()
+      } catch {
+        chainPublished = false
+      }
+      return {
+        namespace: this.namespace,
+        passphrase: newPassphrase,
+        successor,
+        attestation,
+        chain: this.attestations,
+        seq: nextSeq,
+        rekeyed: Object.keys(nextEntries),
+        skipped,
+        chainPublished,
+      }
+    }
   }
 }
 

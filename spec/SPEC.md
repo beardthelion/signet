@@ -93,6 +93,13 @@ total loss by design; there is no recovery path in this version.
   itself passphrase-encrypted.
 - **SN-103.** Key loss is total loss. Implementations MUST document this and
   MUST NOT imply recovery.
+- **SN-104.** Re-keying MUST derive a new encryption key from a new
+  passphrase (SN-031) and re-encrypt every current entry and the integrity
+  manifest under it. The same publish MUST rotate the signing key
+  (SN-050/051), signing the new manifest with the successor key. After the
+  re-key, the old passphrase MUST NOT decrypt the current entries or
+  manifest. Re-keying does not erase ciphertext the store already holds: an
+  old passphrase still decrypts any old blobs a backend keeps.
 
 ## 3. Envelope
 

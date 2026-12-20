@@ -1,7 +1,7 @@
 # Recovery runbook
 
-Two failures can strand a signet: custody loss and anti-rollback lockout.
-They have very different endings.
+Three failures need a runbook: custody loss, anti-rollback lockout, and a
+leaked passphrase. They have very different endings.
 
 ## Custody loss is passport loss
 
@@ -84,6 +84,60 @@ routine fix: do it only after confirming the remote manifest verifies
 and the content is what you want. Custody bundles carry `manifestSeqs`,
 so an imported backup has the same floor as the export-time custody and
 will hit the same lockout until it is reset.
+
+## Re-key after a leaked passphrase
+
+All entries share one encryption key derived from the passphrase (SN-031).
+If the passphrase leaks, run `signet rekey` on a trusted machine that has
+custody. The command does three things in one publish (SN-104):
+
+1. Generates a new passphrase and derives a new encryption key.
+2. Decrypts every current entry, re-encrypts it under the new key, and
+   publishes the next manifest over the new ciphertext hashes.
+3. Rotates the signing key (SN-050/051) and signs the new manifest with the
+   successor key. The old signing key retires at the server.
+
+```sh
+signet rekey
+```
+
+The command prints the new passphrase once. Save it as you would a new
+passport. It also saves the new passphrase, the successor signing key, and
+the extended rotation chain in this machine's custody, then presents the
+chain to the server. The namespace stays bound to the genesis DID.
+
+Limits and aftermath:
+
+- The re-key moves the old signing key out of authority. The old key can no
+  longer push or pull after the chain is presented.
+- The old passphrase cannot decrypt the current entries or manifest.
+- The old passphrase can still decrypt any old ciphertext that the store,
+  or its backend history, still holds. The reference server deletes blobs
+  the new manifest no longer names (`reclaim`), but an S3 bucket with
+  versioning on can keep old versions. To remove that exposure, delete old
+  versions in the bucket or move to a fresh namespace and bucket.
+- A re-key uploads every entry in one PUT. A signet larger than the server's
+  request body cap (`SIGNET_MAX_BODY_BYTES`, 48 MiB by default) is refused
+  with `payload_too_large`; nothing changes on the server.
+- Another device that pushes between the read and the write gets a 409; the
+  re-key re-reads and re-encrypts that entry too, up to 4 attempts.
+- `signet rekey` refuses to run when `SIGNET_PASSPHRASE` is set, because that
+  variable would shadow the newly saved custody passphrase.
+- Unset `SIGNET_PASSPHRASE` and restart any running `signet mcp` process
+  after the re-key; both hold the old key.
+
+After the re-key:
+
+1. Export a new custody bundle: `signet export <bundle>`. Old bundles carry
+   the old passphrase and the old signing key and stop working.
+2. On every other device, run `signet import <bundle> --force`, then pull
+   once.
+3. Rotate the leaked passphrase wherever it was used, if it was reused
+   elsewhere.
+
+If re-keying is not enough (for example, the signing key also leaked, or the
+store keeps a long history of old blobs), start a new signet with
+`signet init` and push your state into it.
 
 ## Rotation aftermath
 

@@ -30,7 +30,8 @@ plaintext.
 | Network | Untrusted | Carries requests and responses. Loopback is the only default path; non-loopback binds need TLS (SN-091). |
 | Other people and unauthenticated clients | Untrusted | Need a bearer token bound to an authorized DID for the namespace (SN-090). |
 | Agent, harness, and model | Semitrusted | Receives plaintext by design when it reads the signet. Can write entries through the tools it is given. |
-| Previous signing key holder | Authorized to rotate | Control of the previous key is the whole authorization for a rotation (SN-051). |
+| Previous signing key holder | Authorized to rotate | Control of the previous key is the whole authorization for a rotation (SN-051). After a re-key presents its chain, the previous key is retired at the server (SN-104). |
+| Previous passphrase holder | Untrusted | Can decrypt old ciphertext that a store still keeps. Cannot decrypt state after `signet rekey` (SN-104). |
 
 This model assumes the holder's machine and OS are not compromised, the OS
 keychain works as designed, the Bun runtime and dependencies are not
@@ -153,7 +154,17 @@ versioning off).
 
 Signing-key rotation replaces the signing key only. It does not derive a new
 encryption key and does not re-encrypt existing entries (SN-050 to SN-053,
-SN-031).
+SN-031). For a leaked passphrase, `signet rekey` (SN-104) derives a new key
+from a new passphrase, re-encrypts every entry and the manifest in one
+publish, signs the new manifest with a successor signing key, and presents
+the extended rotation chain so the old signing key retires. The old
+passphrase cannot decrypt the current entries or manifest.
+
+The limit is history. Re-keying overwrites blobs that share the same entry
+key, but a store or backend that keeps old versions still holds ciphertext
+the leaked passphrase can decrypt. The reference server reclaims unreferenced
+blobs, yet an S3 bucket with versioning on keeps old versions until they are
+deleted. `docs/recovery.md` explains when to start a new signet instead.
 
 ### Rotation retires the old manifest signing key
 

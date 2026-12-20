@@ -85,6 +85,11 @@
     },
     { "id": "SN-101", "title": "init writes no committable secrets", "check": "checkInitCustody" },
     { "id": "SN-102", "title": "export/import custody transfer", "check": "checkExportImport" },
+    {
+      "id": "SN-104",
+      "title": "re-key re-encrypts under a new key and rotates signing",
+      "check": "checkRekey"
+    },
     { "id": "SN-110", "title": "pre-encryption secret scan", "check": "checkSecretScan" },
     { "id": "SN-120", "title": "provenance frontmatter", "check": "checkProvenance" },
     { "id": "SN-200", "title": "suite CLI vector conformance", "check": "checkCliVectors" },

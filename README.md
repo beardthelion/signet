@@ -17,7 +17,7 @@ never read. Switching harnesses stops meaning starting over.
 - `src/check/` - `signet-check` conformance checker
 - `src/learn/` - learning capture: distills sessions into durable memory
 - `bin/signet.ts` - the `signet` CLI (`init`, `push`, `pull`, `export`,
-  `import`, `serve`, `mcp`)
+  `import`, `rotate`, `rekey`, `serve`, `mcp`)
 - `bin/signet-check.ts` - the conformance checker CLI
 
 ## Quickstart
@@ -72,7 +72,8 @@ The server refuses to start when the bucket or either key is missing. Set
   file.
 - Identity is `did:key` (required) and `did:web` (optional). Key rotation uses
   signed successor attestations; the namespace stays bound to the genesis DID.
-  Key loss is total loss.
+  If the passphrase leaks, `signet rekey` re-encrypts all state under a new
+  passphrase and rotates the signing key (SN-104). Key loss is total loss.
 - Self-hostable by default on your own hardware or a VPS. A hosted service is
   a later stage, not a dependency.
 - Permission grants port as named records a consuming harness re-interprets
