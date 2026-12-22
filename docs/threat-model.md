@@ -203,9 +203,16 @@ client can verify it.
 - On macOS, the `security` tool receives the stored secret as a command
   argument. It is briefly visible in the process list to the same user
   (`src/client/keychain.ts`).
-- `signet pull` and session hydration write decrypted files to the target
-  directory with the user's default file mode (`bin/signet.ts`). They are
-  plaintext files. Protect that directory as you protect the state itself.
+- `signet pull` and `signet session pull` (hydration) write decrypted files
+  owner-only: directories are `0700` and files are `0600`
+  (`src/client/owner_files.ts`). A target directory, or a subdirectory in
+  it, that is readable by group or other users (any `077` bit) is refused
+  before any file is written, with no automatic mode change. A symlink or
+  other non-regular file at a destination path is refused too. These files
+  are still plaintext on disk: a process that runs as the holder user can
+  read them, and any backup, sync tool, or copy you make keeps them as
+  plaintext under the mode that tool gives them. Protect that directory as
+  you protect the state itself.
 - The exported custody bundle carries both secrets, the rotation chain, and
   the sequence floors (SN-102). It is encrypted with the export passphrase
   and written `0600`. A weak export passphrase, or a leaked one, exposes

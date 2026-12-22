@@ -33,8 +33,8 @@
  */
 
 import { chmodSync, renameSync } from 'node:fs'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { SignetClient } from '../src/client/client.ts'
 import {
@@ -47,6 +47,7 @@ import {
   saveCustody,
 } from '../src/client/custody.ts'
 import { generateIdentity, namespaceFor } from '../src/client/identity.ts'
+import { writePlaintextFiles } from '../src/client/owner_files.ts'
 import { scanModeFromEnv } from '../src/client/secretscan.ts'
 import { clientFromCustody, persistManifestSeq } from '../src/client/session.ts'
 import { handoffPack, parseHandoffArgs } from '../src/client/session_handoff.ts'
@@ -209,11 +210,9 @@ async function cmdPush(dir: string): Promise<void> {
 async function cmdPull(dir: string): Promise<void> {
   const { client, secrets } = await makeClient()
   const r = await client.pull()
-  for (const [key, plaintext] of Object.entries(r.entries)) {
-    const dest = join(dir, ...key.split('/'))
-    await mkdir(dirname(dest), { recursive: true })
-    await writeFile(dest, plaintext)
-  }
+  // Decrypted state is plaintext: write it owner-only (0600 in 0700 dirs)
+  // and refuse a shared target directory.
+  await writePlaintextFiles(dir, r.entries)
   await recordSeq(client, secrets)
   console.log(
     `pulled ${r.namespace} seq ${r.seq}: ${Object.keys(r.entries).length} entries -> ${dir}`,
@@ -453,11 +452,7 @@ async function cmdSession(
     console.log(`no mirror for session ${id}`)
     return
   }
-  for (const [name, content] of Object.entries(files)) {
-    const dest = join(dir, name)
-    await mkdir(dirname(dest), { recursive: true })
-    await writeFile(dest, content)
-  }
+  await writePlaintextFiles(dir, files)
   await recordSeq(client, secrets)
   console.log(`hydrated session ${id}: ${Object.keys(files).length} files -> ${dir}`)
 }
