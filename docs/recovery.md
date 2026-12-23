@@ -102,9 +102,42 @@ signet rekey
 ```
 
 The command prints the new passphrase once. Save it as you would a new
-passport. It also saves the new passphrase, the successor signing key, and
-the extended rotation chain in this machine's custody, then presents the
+passport. It saves the prepared secrets in custody before the upload and
+promotes them once the new manifest is confirmed, then presents the new
 chain to the server. The namespace stays bound to the genesis DID.
+
+### If a re-key stops part-way
+
+Re-key is crash-safe. Before it uploads anything, `signet rekey` saves the
+prepared re-key (the new passphrase, the successor signing key, and the
+extended rotation chain) as `pendingRekey` in custody. The new manifest and
+every entry land in one PUT, so the store never holds a mix of old-key and
+new-key data. The active custody fields stay unchanged until the publish is
+confirmed.
+
+If the command is interrupted (a crash, a kill, a lost response, or a custody
+save that fails after the upload), the next signet command resolves the
+pending record against the store before it does anything else:
+
+- The old state still verifies: the upload never reached the store. The
+  pending record is dropped and the existing passphrase and signing key stay
+  active. A note on stderr says so; no secret changed.
+- The new state verifies: the upload did land. The pending secrets become
+  active, the anti-rollback floor moves to the new manifest seq, and the new
+  chain is presented, which retires the old signing key. If the command died
+  before it printed the new passphrase, the recovery note prints it once on
+  stderr. Save it, then export a fresh bundle.
+- Neither state verifies (for example after tampering or a rollback): the
+  command fails closed and leaves custody unchanged. Inspect the store before
+  retrying. Do not delete `pendingRekey` by hand.
+
+The pending record lives in custody under the same protection as the other
+secrets. `signet export` during that window carries it in the bundle, so an
+import on another device can finish the same recovery.
+
+If `signet rekey` fails and prints `re-key did not finish`, run any signet
+command online (for example `signet pull <dir>`) to reconcile the pending
+record.
 
 Limits and aftermath:
 

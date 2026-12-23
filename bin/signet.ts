@@ -36,7 +36,7 @@ import { chmodSync, renameSync } from 'node:fs'
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { SignetClient } from '../src/client/client.ts'
+import { type RekeyResult, SignetClient } from '../src/client/client.ts'
 import {
   type CustodySecrets,
   defaultCustodyBackend,
@@ -103,7 +103,11 @@ async function readSignetDir(dir: string): Promise<Record<string, string>> {
 // ─── Custody + client wiring ────────────────────────────────────────────
 
 async function makeClient(): Promise<{ client: SignetClient; secrets: CustodySecrets }> {
-  const wired = await clientFromCustody()
+  const wired = await clientFromCustody({
+    // An interrupted re-key is resolved when custody is loaded; keep its
+    // notice off stdout so machine-readable commands stay parseable.
+    onNotice: message => console.error(message),
+  })
   if (!wired) {
     throw new Error('no custody found - run `signet init` or `signet import` first')
   }
@@ -283,7 +287,28 @@ async function cmdRekey(): Promise<void> {
   }
   const { client, secrets } = await makeClient()
   const passphrase = generatePassphrase()
-  const r = await client.rekey(passphrase)
+  const plan = client.prepareRekey(passphrase)
+  // Phase 1: write the pending re-key into custody before anything is
+  // uploaded. If this save fails, the store still holds the old state and
+  // nothing changed. If the process stops after the publish, the next
+  // command finds the pending record and completes or discards it (SN-104).
+  await saveCustody({
+    ...secrets,
+    pendingRekey: {
+      passphrase: plan.passphrase,
+      pkcs8: plan.successor.pkcs8.toString('base64'),
+      attestations: plan.chain,
+    },
+  })
+  let r: RekeyResult
+  try {
+    r = await client.rekey(passphrase, plan)
+  } catch (err) {
+    throw new Error(
+      `re-key did not finish: ${(err as Error).message}. ` +
+        'The pending re-key is saved in custody; run any signet command online to finish or discard it.',
+    )
+  }
   const updated: CustodySecrets = {
     ...secrets,
     passphrase: r.passphrase,
@@ -294,15 +319,13 @@ async function cmdRekey(): Promise<void> {
   try {
     await saveCustody(updated)
   } catch (err) {
-    // The store already holds state only the new secrets can read. Print the
-    // custody document so the holder can save it by hand instead of losing
-    // the signet. This is the one place a secret goes to stderr, and only
-    // after a save failure.
+    // The pending record saved in phase 1 already holds the new passphrase,
+    // signing key, and chain, so the next command can still finish the
+    // re-key. Keep the message free of secrets.
     console.error(
-      'warning: the signet is re-keyed on the server, but the new custody could not be saved locally.',
+      'warning: the re-key is published, but the local custody update failed; ' +
+        'the pending re-key is still saved in custody and the next command will finish it.',
     )
-    console.error('Save this custody JSON into your custody store now, or the signet is lost:')
-    console.error(JSON.stringify(updated))
     throw new Error(`custody save failed after re-key: ${(err as Error).message}`)
   }
   const n = r.rekeyed.length

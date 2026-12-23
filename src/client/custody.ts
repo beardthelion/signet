@@ -44,6 +44,21 @@ import { DidKey, RotationAttestation } from '../types/index.ts'
 import { decryptEntry, deriveKey, encryptEntry } from './crypto.ts'
 import { detectSecretStore, type SecretStore } from './keychain.ts'
 
+/**
+ * Secrets for a re-key that is prepared locally but not yet confirmed
+ * against the store (SN-104). `signet rekey` saves this record before it
+ * publishes the new ciphertext, so a crash after the publish cannot lose
+ * the new passphrase or signing key. The active custody fields stay valid
+ * until recovery promotes this record, or clears it when the store never
+ * changed.
+ */
+export const PendingRekey = z.object({
+  passphrase: z.string().min(1),
+  pkcs8: z.string().min(1),
+  attestations: z.array(RotationAttestation),
+})
+export type PendingRekey = z.infer<typeof PendingRekey>
+
 /** What custody protects: both secrets, plus the rotation/auth state. */
 export const CustodySecrets = z.object({
   version: z.literal(1),
@@ -57,6 +72,8 @@ export const CustodySecrets = z.object({
   attestations: z.array(RotationAttestation).default([]),
   /** Last verified integrity-manifest seq per namespace (SN-041 anti-rollback). */
   manifestSeqs: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  /** Set while a re-key is in flight; cleared once the store is reconciled. */
+  pendingRekey: PendingRekey.optional(),
 })
 export type CustodySecrets = z.infer<typeof CustodySecrets>
 
@@ -279,6 +296,7 @@ type BundlePayload = {
   pkcs8: string
   attestations: RotationAttestation[]
   manifestSeqs: Record<string, number>
+  pendingRekey?: PendingRekey
 }
 
 /**
@@ -293,6 +311,7 @@ export function exportBundle(secrets: CustodySecrets, exportPassphrase: string):
     pkcs8: secrets.pkcs8,
     attestations: secrets.attestations,
     manifestSeqs: secrets.manifestSeqs,
+    ...(secrets.pendingRekey ? { pendingRekey: secrets.pendingRekey } : {}),
   }
   const key = deriveKey(exportPassphrase, EXPORT_NS)
   const blob = encryptEntry(key, EXPORT_ENTRY_KEY, JSON.stringify(payload))

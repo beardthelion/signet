@@ -30,7 +30,13 @@ import {
   sessionEntryKey,
 } from '../src/client/client.ts'
 import { ciphertextHash, decryptEntry, deriveKey, encryptEntry } from '../src/client/crypto.ts'
-import { exportBundle, importBundle, loadCustody, saveCustody } from '../src/client/custody.ts'
+import {
+  type CustodySecrets,
+  exportBundle,
+  importBundle,
+  loadCustody,
+  saveCustody,
+} from '../src/client/custody.ts'
 import {
   attestationHash,
   canonicalJson,
@@ -42,6 +48,7 @@ import {
   signMessage,
   verifyDidSignature,
 } from '../src/client/identity.ts'
+import { resolvePendingRekey } from '../src/client/session.ts'
 import type { RotationAttestation } from '../src/types/index.ts'
 
 // ─── In-process wire stub ───────────────────────────────────────────────
@@ -295,6 +302,10 @@ function makeStub() {
     blobs,
     /** The live token map - tests clear it to force a 401/re-auth. */
     tokens,
+    /** Forget every presented rotation chain (as if the server never stored it). */
+    forgetChains: () => chains.clear(),
+    /** The rotation chain the server currently holds for a genesis DID. */
+    getChain: (genesis: string) => chains.get(genesis),
     /** Force the next PUT to answer 409 stale_base; `effect` runs as it fires. */
     tripNextPut: (effect?: () => void | Promise<void>) => {
       failNextPut = true
@@ -984,6 +995,179 @@ describe('re-key (SN-104)', () => {
     })
     const out = await fresh.pull()
     expect(out.entries['memory/a.md']).toBe('v1\n')
+  })
+})
+
+describe('re-key crash recovery (SN-104)', () => {
+  const NEW_PASS = 'recovered passphrase'
+
+  async function oldSignet() {
+    const stub = makeStub()
+    const genesis = generateIdentity()
+    const client = clientFor(stub, genesis)
+    await client.init()
+    await client.push({ 'memory/a.md': 'alpha\n' })
+    const ns = client.namespace
+    const secrets: CustodySecrets = {
+      version: 1,
+      genesisDid: genesis.did,
+      passphrase: PASS,
+      pkcs8: genesis.pkcs8.toString('base64'),
+      attestations: [],
+      manifestSeqs: { [ns]: client.manifestSeq },
+    }
+    return { stub, genesis, client, ns, secrets }
+  }
+
+  function withPending(
+    secrets: CustodySecrets,
+    plan: ReturnType<SignetClient['prepareRekey']>,
+  ): CustodySecrets {
+    return {
+      ...secrets,
+      pendingRekey: {
+        passphrase: plan.passphrase,
+        pkcs8: plan.successor.pkcs8.toString('base64'),
+        attestations: plan.chain,
+      },
+    }
+  }
+
+  test('prepareRekey builds the successor plan without touching the network', async () => {
+    const { stub, client } = await oldSignet()
+    const before = stub.requests().length
+    const plan = client.prepareRekey(NEW_PASS)
+    expect(stub.requests()).toHaveLength(before)
+    expect(plan.attestation.newDid).toBe(plan.successor.did)
+    expect(plan.attestation.seq).toBe(1)
+    expect(plan.chain).toEqual([plan.attestation])
+    expect(() => client.prepareRekey(PASS)).toThrow(/matches the current/)
+    expect(() => client.prepareRekey('   ')).toThrow(/must not be empty/)
+    // A plan for another passphrase is refused before any request goes out.
+    await expect(client.rekey('another passphrase', plan)).rejects.toThrow(/different passphrase/)
+    expect(stub.requests()).toHaveLength(before)
+    const r = await client.rekey(NEW_PASS, plan)
+    expect(r.attestation.newDid).toBe(plan.successor.did)
+    expect(r.passphrase).toBe(NEW_PASS)
+  })
+
+  test('discards a pending re-key when the store still holds the old state', async () => {
+    const { stub, genesis, client, ns, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    const putsBefore = stub.requests().filter(r => r.startsWith('PUT')).length
+    const res = await resolvePendingRekey(pending, {
+      url: 'http://stub',
+      fetchFn: stub.fetchFn,
+    })
+    expect(res.status).toBe('aborted')
+    expect(res.passphrase).toBeUndefined()
+    expect(res.secrets.pendingRekey).toBeUndefined()
+    expect(res.secrets.passphrase).toBe(PASS)
+    expect(res.secrets.pkcs8).toBe(secrets.pkcs8)
+    expect(res.secrets.attestations).toEqual([])
+    // The caller's custody object is not mutated.
+    expect(pending.pendingRekey).toBeDefined()
+    // No upload happened, and the old signing key is still authorized: the
+    // pending probe never presented the successor chain.
+    expect(stub.requests().filter(r => r.startsWith('PUT')).length).toBe(putsBefore)
+    expect(stub.getChain(genesis.did)).toBeUndefined()
+    const old = clientFor(stub, genesis, { lastSeq: res.secrets.manifestSeqs[ns] })
+    const pushed = await old.push({ 'memory/b.md': 'still old key\n' })
+    expect(pushed.seq).toBe(secrets.manifestSeqs[ns]! + 1)
+  })
+
+  test('completes a pending re-key when the store holds the new state', async () => {
+    const { stub, genesis, client, ns, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    const r = await client.rekey(NEW_PASS, plan)
+    // Simulate a crash before custody was updated: custody still holds the old
+    // active secrets plus the pending record.
+    const res = await resolvePendingRekey(pending, {
+      url: 'http://stub',
+      fetchFn: stub.fetchFn,
+    })
+    expect(res.status).toBe('completed')
+    expect(res.passphrase).toBe(NEW_PASS)
+    expect(res.secrets.pendingRekey).toBeUndefined()
+    expect(res.secrets.passphrase).toBe(NEW_PASS)
+    expect(res.secrets.pkcs8).toBe(plan.successor.pkcs8.toString('base64'))
+    expect(res.secrets.attestations).toEqual(plan.chain)
+    expect(res.secrets.manifestSeqs[ns]).toBe(r.seq)
+
+    const recovered = clientFor(stub, identityFromPkcs8(Buffer.from(res.secrets.pkcs8, 'base64')), {
+      genesisDid: genesis.did,
+      attestations: res.secrets.attestations,
+      passphrase: res.secrets.passphrase,
+      lastSeq: res.secrets.manifestSeqs[ns],
+    })
+    const out = await recovered.pull()
+    expect(out.entries['memory/a.md']).toBe('alpha\n')
+
+    // Reconciling the promoted custody again is a no-op.
+    const again = await resolvePendingRekey(res.secrets, {
+      url: 'http://stub',
+      fetchFn: stub.fetchFn,
+    })
+    expect(again.status).toBe('none')
+  })
+
+  test('completes recovery when the old key was never retired at the server', async () => {
+    const { stub, genesis, client, ns, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    await client.rekey(NEW_PASS, plan)
+    // The process died before the successor chain reached the server, so the
+    // old key still authenticates but cannot decrypt the new manifest.
+    stub.forgetChains()
+    const res = await resolvePendingRekey(pending, {
+      url: 'http://stub',
+      fetchFn: stub.fetchFn,
+    })
+    expect(res.status).toBe('completed')
+    expect(res.passphrase).toBe(NEW_PASS)
+    expect(res.secrets.manifestSeqs[ns]).toBe(3)
+    // The recovery probe presented the successor chain, so the new key is the
+    // authorized one and the old key can no longer read the re-keyed state.
+    expect(stub.getChain(genesis.did)?.[0]?.newDid).toBe(plan.successor.did)
+    const old = clientFor(stub, genesis)
+    await expect(old.pull()).rejects.toThrow(/could not decrypt/)
+  })
+
+  test('fails closed and leaves custody unchanged when neither state verifies', async () => {
+    const { stub, client, ns, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    const garbage = Buffer.from('not a manifest')
+    const hash = `sha256:${sha256Hex('not a manifest')}`
+    stub.blobs.set(`${ns}|${hash}`, garbage)
+    stub.repointEntry(ns, MANIFEST_ENTRY_KEY, hash)
+    await expect(
+      resolvePendingRekey(pending, { url: 'http://stub', fetchFn: stub.fetchFn }),
+    ).rejects.toThrow(/interrupted re-key could not be resolved.*Custody is unchanged/)
+    expect(pending.pendingRekey).toBeDefined()
+  })
+
+  test('leaves the pending record in place when the store cannot be reached', async () => {
+    const { client, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    const offline = (async () => {
+      throw new TypeError('offline')
+    }) as unknown as typeof fetch
+    await expect(
+      resolvePendingRekey(pending, { url: 'http://stub', fetchFn: offline }),
+    ).rejects.toThrow(/interrupted re-key could not be checked; custody is unchanged/)
+    expect(pending.pendingRekey).toBeDefined()
+  })
+
+  test('custody export carries a pending re-key so a backup can finish recovery', async () => {
+    const { client, secrets } = await oldSignet()
+    const plan = client.prepareRekey(NEW_PASS)
+    const pending = withPending(secrets, plan)
+    const restored = importBundle(exportBundle(pending, 'export pass'), 'export pass')
+    expect(restored.pendingRekey).toEqual(pending.pendingRekey)
   })
 })
 

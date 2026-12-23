@@ -164,6 +164,14 @@ export type RekeyResult = {
   chainPublished: boolean
 }
 
+/** A prepared re-key: the successor key, its attestation, and the chain. */
+export type RekeyPlan = {
+  passphrase: string
+  successor: Identity
+  attestation: RotationAttestation
+  chain: RotationAttestation[]
+}
+
 /** A refusal from the server, carrying its error code and details verbatim. */
 export class SignetHttpError extends Error {
   constructor(
@@ -912,6 +920,18 @@ export class SignetClient {
   }
 
   /**
+   * Verify the remote integrity manifest under this client's credentials and
+   * return its seq, or null when the namespace holds no signet. Downloads no
+   * entry bodies. Used to reconcile an interrupted re-key (SN-104).
+   */
+  async probeManifestSeq(): Promise<number | null> {
+    const remote = await this.remoteManifest()
+    if (!remote) return null
+    this.adoptManifest(remote)
+    return remote.seq
+  }
+
+  /**
    * Pull + decrypt every entry. The signed manifest is verified first
    * (SN-041), then each blob's ciphertext hash is checked against it before
    * decryption - a blob the manifest does not name, or that fails GCM, is a
@@ -1055,6 +1075,41 @@ export class SignetClient {
   }
 
   /**
+   * Build the successor key and rotation attestation for a re-key (SN-104)
+   * without contacting the server. `signet rekey` saves this plan in custody
+   * before it publishes, so a crash at any point leaves the new secrets
+   * recoverable; pass the plan to rekey() to keep the same successor on
+   * every retry.
+   */
+  prepareRekey(newPassphrase: string): RekeyPlan {
+    if (typeof newPassphrase !== 'string' || newPassphrase.trim() === '') {
+      throw new Error('signet: the new passphrase must not be empty')
+    }
+    if (deriveKey(newPassphrase, this.namespace).equals(this.encKey)) {
+      throw new Error('signet: the new passphrase matches the current one')
+    }
+    const successor = generateIdentity()
+    const seq = this.attestations.length + 1
+    const prevHash =
+      seq === 1
+        ? GENESIS_PREV_HASH
+        : attestationHash(this.attestations[this.attestations.length - 1]!)
+    const attestation = buildRotationAttestation({
+      genesisDid: this.genesisDid,
+      signer: this.identity.privateKey,
+      newDid: successor.did,
+      seq,
+      prevHash,
+    })
+    return {
+      passphrase: newPassphrase,
+      successor,
+      attestation,
+      chain: [...this.attestations, attestation],
+    }
+  }
+
+  /**
    * Re-key the signet (SN-104): re-encrypt every current entry and the
    * integrity manifest under a key derived from `newPassphrase`, publish the
    * next manifest signed by a fresh successor signing key, and present the
@@ -1066,11 +1121,14 @@ export class SignetClient {
    * and re-encrypts under the original key, bounded to 4 attempts. Any entry
    * that fails to verify or decrypt fails the operation before any upload.
    *
+   * `plan`, when given, comes from prepareRekey() and pins the successor so
+   * the caller can persist the new secrets before this network call.
+   *
    * On success this client switches itself to the new key and successor
    * identity, so the caller can keep using it; the caller must still save
    * the returned passphrase, successor key, and chain in custody.
    */
-  async rekey(newPassphrase: string): Promise<RekeyResult> {
+  async rekey(newPassphrase: string, plan?: RekeyPlan): Promise<RekeyResult> {
     if (typeof newPassphrase !== 'string' || newPassphrase.trim() === '') {
       throw new Error('signet: the new passphrase must not be empty')
     }
@@ -1078,20 +1136,20 @@ export class SignetClient {
     if (newKey.equals(this.encKey)) {
       throw new Error('signet: the new passphrase matches the current one')
     }
-    const successor = generateIdentity()
-    const rotSeq = this.attestations.length + 1
-    const prevHash =
-      rotSeq === 1
-        ? GENESIS_PREV_HASH
-        : attestationHash(this.attestations[this.attestations.length - 1]!)
-    const attestation = buildRotationAttestation({
-      genesisDid: this.genesisDid,
-      signer: this.identity.privateKey,
-      newDid: successor.did,
-      seq: rotSeq,
-      prevHash,
-    })
-    const attestationKey = `identity/rotations/${rotSeq}.json`
+    const prepared = plan ?? this.prepareRekey(newPassphrase)
+    if (prepared.passphrase !== newPassphrase) {
+      throw new Error('signet: the re-key plan was prepared for a different passphrase')
+    }
+    if (
+      prepared.chain.length !== this.attestations.length + 1 ||
+      canonicalJson(prepared.chain.slice(0, -1)) !== canonicalJson(this.attestations) ||
+      canonicalJson(prepared.attestation) !==
+        canonicalJson(prepared.chain[prepared.chain.length - 1])
+    ) {
+      throw new Error("signet: the re-key plan does not extend this client's rotation chain")
+    }
+    const { successor, attestation, chain } = prepared
+    const attestationKey = `identity/rotations/${attestation.seq}.json`
     const attestationText = `${canonicalJson(attestation)}\n`
 
     const maxAttempts = 4
@@ -1177,7 +1235,7 @@ export class SignetClient {
       // now presents the new chain, which retires the old signing key at the
       // server (SN-052) before this call returns.
       this.identity = successor
-      this.attestations = [...this.attestations, attestation]
+      this.attestations = chain
       this.encKey = newKey
       this.lastSeq = nextSeq
       this.lastManifestCanonical = lastCanonical

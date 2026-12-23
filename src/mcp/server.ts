@@ -51,6 +51,9 @@ export async function main(): Promise<void> {
     // diagnostics channel.
     onScanWarning: findings =>
       stderr(`${findings.length} potential secret(s) in pushed entries (scan mode warn)`),
+    // Recovery notices (for example from an interrupted re-key) stay off the
+    // protocol channel for the same reason.
+    onNotice: message => stderr(message),
   })
   if (!wired) {
     stderr('no custody found - run `signet init` or `signet import` first')
