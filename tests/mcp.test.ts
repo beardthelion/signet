@@ -883,14 +883,9 @@ describe('conflict guard for MCP write tools', () => {
       expect(r.text).toMatch(/nothing was uploaded/i)
       // A conflicted call never persists a new floor.
       expect(b.synced.length).toBe(syncedBefore)
-      // session_push reads the remote manifest first (to read the mirror
-      // index), so only that tool adopts the seq in memory; its persisted
-      // floor stays unchanged and the push still conflicts.
-      if (c.name === 'session_push') {
-        expect(b.client.manifestSeq).toBe(remoteSeq)
-      } else {
-        expect(b.client.manifestSeq).toBe(floorBefore)
-      }
+      // No tool moves the in-memory seq on a conflict, and none persists a
+      // new floor: the next write still conflicts until a recall.
+      expect(b.client.manifestSeq).toBe(floorBefore)
     }
 
     // Nothing the failed calls tried to write reached the store.
@@ -903,6 +898,58 @@ describe('conflict guard for MCP write tools', () => {
     const note = await a.tools.get('memory/note.md')
     expect(note.text).toContain('v1')
     expect(note.text).not.toContain('from B')
+  })
+
+  test('a conflicted session_push keeps the in-memory seq, so later writes still conflict', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = rig({ stub, identity: id })
+    const b = rig({ stub, identity: id })
+
+    await a.tools.save('memory/note.md', 'v1\n') // seq 1
+    const read = await b.tools.get('memory/note.md') // B adopts seq 1
+    expect(read.text).toContain('v1')
+    expect(b.client.manifestSeq).toBe(1)
+
+    // A moves the store to seq 2.
+    const bump = await a.tools.save('memory/note.md', 'from A\n')
+    expect(bump.isError).toBeUndefined()
+    expect(a.client.manifestSeq).toBe(2)
+    const syncedBefore = b.synced.length
+
+    // session_push reads the remote index before its guarded push. That read
+    // must not move B's in-memory seq to 2, or the next write would pass the
+    // guard without a recall.
+    const conflict = await b.tools.sessionPush('sess-1', {
+      'session.json': '{"id":"sess-1"}\n',
+    })
+    expect(conflict.isError).toBe(true)
+    expect(conflict.text).toContain('push conflict')
+    expect(b.client.manifestSeq).toBe(1)
+    expect(b.synced.length).toBe(syncedBefore)
+
+    // A later write in the same process still conflicts.
+    const save = await b.tools.save('memory/note.md', 'from B\n')
+    expect(save.isError).toBe(true)
+    expect(save.text).toContain('push conflict')
+    expect(save.text).toContain('seq 1')
+    expect(save.text).toContain('seq 2')
+    expect(b.client.manifestSeq).toBe(1)
+    expect(b.synced.length).toBe(syncedBefore)
+
+    // Recall adopts seq 2; the replay succeeds at seq 3.
+    const recall = await b.tools.recall('note')
+    expect(recall.isError).toBeUndefined()
+    expect(b.client.manifestSeq).toBe(2)
+    const retry = await b.tools.sessionPush('sess-1', {
+      'session.json': '{"id":"sess-1"}\n',
+    })
+    expect(retry.isError).toBeUndefined()
+    expect(b.client.manifestSeq).toBe(3)
+
+    const stored = await a.tools.sessionPull('sess-1')
+    expect(stored.isError).toBeUndefined()
+    expect(stored.text).toContain('{"id":"sess-1"}')
   })
 })
 

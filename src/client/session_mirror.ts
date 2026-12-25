@@ -254,7 +254,9 @@ export async function mirrorSession(
 
   let prior: MirrorIndex | null = null
   const indexKey = seqKey(sessionId, INDEX_SEQ)
-  const indexBytes = await client.readEntry(indexKey)
+  // Read the prior index without adopting its manifest seq: if the guarded
+  // push below conflicts, this client's seq must stay where it was.
+  const indexBytes = await client.readEntry(indexKey, { adopt: false })
   if (indexBytes !== null && indexBytes.length <= MAX_INDEX_BYTES) {
     try {
       prior = parseIndex(indexBytes)

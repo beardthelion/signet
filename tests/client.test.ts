@@ -838,8 +838,9 @@ describe('wire failures surface honestly', () => {
       expect((err as SignetConflictError).expectedSeq).toBe(1)
       expect((err as SignetConflictError).remoteSeq).toBe(2)
     }
-    // Only the attempt that matched the expected seq was adopted.
-    expect(b.manifestSeq).toBe(1)
+    // The conflict restored the pre-push seq (0), not the seq adopted by the
+    // attempt that lost the race, so the client stays behind the store.
+    expect(b.manifestSeq).toBe(0)
     const out = await b.pull()
     expect(out.entries['memory/a.md']).toBe('from a\n')
   })

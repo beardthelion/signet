@@ -753,6 +753,11 @@ export class SignetClient {
     // caller's intent was formed here, so a deletion recorded after this
     // point still outranks these writes (SN-084).
     let intentBase = -1
+    // A conflicted guarded push must leave the verified seq and same-seq
+    // pin as they were before the push, including a seq adopted on an earlier
+    // attempt: a failed write must not move the guard floor later writes use.
+    const seqBefore = this.lastSeq
+    const canonicalBefore = this.lastManifestCanonical
 
     // Concurrent writers: a 409 means the manifest moved under this push,
     // so re-read, re-merge the caller's delta onto the new base, and retry,
@@ -764,6 +769,8 @@ export class SignetClient {
       // Check before adopting: a conflicted push must not move this client's
       // verified seq, or an unchanged retry would pass the guard without a read.
       if (opts?.expectedSeq !== undefined && baseSeq !== opts.expectedSeq) {
+        this.lastSeq = seqBefore
+        this.lastManifestCanonical = canonicalBefore
         throw new SignetConflictError(this.namespace, opts.expectedSeq, baseSeq)
       }
       if (remote) this.adoptManifest(remote)
@@ -1058,12 +1065,13 @@ export class SignetClient {
    * verified manifest names for the key, and GCM must authenticate under
    * that key. Returns null when the signet does not exist or the manifest
    * does not name the key; a blob the manifest does not name can never reach
-   * decryption.
+   * decryption. With `{ adopt: false }`, the verified seq is not recorded as
+   * this client's manifest seq (used by reads inside a guarded write).
    */
-  async readEntry(entryKey: string): Promise<string | null> {
+  async readEntry(entryKey: string, opts?: { adopt?: boolean }): Promise<string | null> {
     const remote = await this.remoteManifest()
     if (!remote) return null
-    this.adoptManifest(remote)
+    if (opts?.adopt !== false) this.adoptManifest(remote)
     const expectedHash = remote.signed.manifest.entries[entryKey]
     if (expectedHash === undefined) return null
     return this.fetchEntry(entryKey, expectedHash)
