@@ -29,7 +29,7 @@ import { type DistillOptions, distillSession, type Learning } from './distill.ts
 
 /** The slice of the client capture needs: the encrypted push. */
 export type LearnClient = {
-  push(entries: Record<string, string>): Promise<PushResult>
+  push(entries: Record<string, string>, opts?: { expectedSeq?: number }): Promise<PushResult>
 }
 
 export type BlockedLearning = {
@@ -101,7 +101,7 @@ export function renderLearningEntry(
 export async function captureLearnings(
   client: LearnClient,
   learnings: Learning[],
-  opts: { harness?: string } = {},
+  opts: { harness?: string; expectedSeq?: number } = {},
 ): Promise<CaptureOutcome> {
   const harness = opts.harness ?? 'suite'
   const entries: Record<string, string> = {}
@@ -129,7 +129,10 @@ export async function captureLearnings(
   }
   if (Object.keys(clean).length === 0) return { uploaded: [], unchanged: [], blocked }
 
-  const result = await client.push(clean)
+  const result = await client.push(
+    clean,
+    opts.expectedSeq !== undefined ? { expectedSeq: opts.expectedSeq } : {},
+  )
   return {
     uploaded: result.uploaded.filter(k => k !== MANIFEST_ENTRY_KEY),
     unchanged: result.unchanged,
@@ -144,7 +147,7 @@ export async function captureLearnings(
 export async function captureSession(
   client: LearnClient,
   sessions: string | string[],
-  opts: { harness?: string } & DistillOptions = {},
+  opts: { harness?: string; expectedSeq?: number } & DistillOptions = {},
 ): Promise<CaptureOutcome> {
   return captureLearnings(client, distillSession(sessions, opts), opts)
 }

@@ -45,6 +45,35 @@ SIGNET_HOME=/tmp/drill signet pull /tmp/drill-out
 Verified 2026-09-26: import + pull round-trips a full signet (DID, seq,
 all sections, decrypted memory content).
 
+## Push conflict (another device wrote first)
+
+`signet push` and the write tools of `signet mcp` refuse to upload when
+the store's manifest seq is not the seq this machine or process last
+verified. This happens when another device pushed after this machine's
+last pull or push. The command or tool prints a conflict error with both
+sequence numbers and writes nothing: the store and the other device's
+state are unchanged.
+
+From `signet mcp`, the tool error tells the model to re-read the signet,
+reapply the change, then retry. Call `signet_recall` first: the pull
+adopts the newer manifest seq, so the next write passes the guard. A
+retry without the re-read conflicts again. The guarded write tools are
+`signet_save`, `signet_learn`, `signet_delete`, `signet_config_set`,
+`signet_grant_record`, and `signet_session_push`.
+
+To resolve it from the CLI:
+
+1. Pull the newer state into a separate directory: `signet pull <remote-dir>`.
+   Do not pull over your edited directory yet; a pull replaces files.
+2. Compare `<remote-dir>` with your state and merge the changes you want
+   to keep.
+3. Run `signet push <your-dir>` again. The pull moved this machine's
+   sequence floor to the store's seq, so the push now succeeds.
+
+The store keeps the other device's entries until your merged push replaces
+the keys you changed. The same conflict error appears when two pushes race
+and the second writer finds the store at a newer seq.
+
 ## Anti-rollback lockout (store restored from an older backup)
 
 The client persists the highest manifest seq it has verified

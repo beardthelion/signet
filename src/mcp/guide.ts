@@ -107,6 +107,9 @@ there is no recovery path, and nothing on the server can help.
   learned feedback. Skip transient context and anything obvious from the repo.
 - Search before adding to avoid duplicates; delete what is wrong or stale.
 - Session transcripts live under sessions/<id>/<seq>; write them in order.
+- Writes are guarded against concurrent writers. If a write fails with a
+  push conflict, another machine wrote first and nothing was stored. Call
+  signet_recall to read the newer state, reapply your change, then retry.
 `
 
 /** One-paragraph version embedded in the MCP server `instructions`. */

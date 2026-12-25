@@ -173,9 +173,18 @@ function makeStub() {
 
 const PASS = 'mcp test passphrase'
 
-function rig(opts: { workspaceScope?: string; harnessName?: string } = {}) {
-  const stub = makeStub()
-  const id = generateIdentity()
+function rig(
+  opts: {
+    workspaceScope?: string
+    harnessName?: string
+    /** Share one store between two rigs to simulate two machines. */
+    stub?: ReturnType<typeof makeStub>
+    /** Share one holder identity between two rigs to simulate export/import. */
+    identity?: ReturnType<typeof generateIdentity>
+  } = {},
+) {
+  const stub = opts.stub ?? makeStub()
+  const id = opts.identity ?? generateIdentity()
   const client = new SignetClient({
     url: 'http://stub',
     fetchFn: stub.fetchFn,
@@ -771,6 +780,131 @@ describe('signet_session_handoff', () => {
 })
 
 // ─── Refusals and diagnostics ───────────────────────────────────────────
+
+// ─── Concurrent-writer guard ────────────────────────────────────────────
+
+describe('conflict guard for MCP write tools', () => {
+  test('save conflicts instead of overwriting another machine, and retries after recall', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = rig({ stub, identity: id })
+    const b = rig({ stub, identity: id })
+
+    // Machine A creates the entry at seq 1.
+    const first = await a.tools.save('memory/note.md', 'v1\n')
+    expect(first.isError).toBeUndefined()
+    expect(a.client.manifestSeq).toBe(1)
+
+    // Machine B reads seq 1, as after export/import in a second process.
+    const read = await b.tools.get('memory/note.md')
+    expect(read.text).toContain('v1')
+    expect(b.client.manifestSeq).toBe(1)
+
+    // A pushes a change at seq 2.
+    const aEdit = await a.tools.save('memory/note.md', 'from A\n')
+    expect(aEdit.isError).toBeUndefined()
+    expect(a.client.manifestSeq).toBe(2)
+    const bSyncedBefore = b.synced.length
+
+    // B's save conflicts, uploads nothing, and keeps its floor.
+    const conflict = await b.tools.save('memory/note.md', 'from B\n')
+    expect(conflict.isError).toBe(true)
+    expect(conflict.text).toContain('push conflict')
+    expect(conflict.text).toContain('seq 1')
+    expect(conflict.text).toContain('seq 2')
+    expect(conflict.text).toMatch(/nothing was uploaded/i)
+    expect(conflict.text).toContain('signet_recall')
+    expect(b.client.manifestSeq).toBe(1)
+    expect(b.synced.length).toBe(bSyncedBefore)
+
+    // The store still holds A's content.
+    const after = await a.tools.get('memory/note.md')
+    expect(after.text).toContain('from A')
+    expect(after.text).not.toContain('from B')
+
+    // An unchanged retry conflicts again because the floor did not move.
+    const retry = await b.tools.save('memory/note.md', 'from B\n')
+    expect(retry.isError).toBe(true)
+    expect(retry.text).toContain('push conflict')
+
+    // Recall adopts the newer state; reapply and save succeeds.
+    await b.tools.recall('note')
+    expect(b.client.manifestSeq).toBe(2)
+    const merged = await b.tools.save('memory/note.md', 'from A + B\n')
+    expect(merged.isError).toBeUndefined()
+    expect(merged.text).toContain('manifest seq 3')
+
+    const final = await a.tools.get('memory/note.md')
+    expect(final.text).toContain('from A + B')
+  })
+
+  test('every write tool reports a conflict when another machine moved the seq', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = rig({ stub, identity: id })
+    const b = rig({ stub, identity: id })
+
+    await a.tools.save('memory/note.md', 'v1\n') // seq 1
+    await b.tools.get('memory/note.md') // B adopts seq 1
+    expect(b.client.manifestSeq).toBe(1)
+
+    const cases: {
+      name: string
+      call: () => Promise<{ text: string; isError?: boolean }>
+    }[] = [
+      { name: 'save', call: () => b.tools.save('memory/note.md', 'from B\n') },
+      { name: 'learn', call: () => b.tools.learn('user', 'a fact', 'Body.\n') },
+      { name: 'delete', call: () => b.tools.delete('memory/note.md') },
+      { name: 'config_set', call: () => b.tools.configSet('settings.json', '{"x":1}\n') },
+      {
+        name: 'grant_record',
+        call: () =>
+          b.tools.grantRecord({ id: 'g1', action: 'fs.read', scope: 'src/**', confirmed: true }),
+      },
+      {
+        name: 'session_push',
+        call: () => b.tools.sessionPush('sess-1', { 'session.json': '{"id":"sess-1"}\n' }),
+      },
+    ]
+
+    for (const [i, c] of cases.entries()) {
+      // A moves the store one seq ahead of what B last verified.
+      const bump = await a.tools.save(`memory/bump-${i}.md`, `bump ${i}\n`)
+      expect(bump.isError).toBeUndefined()
+      const remoteSeq = a.client.manifestSeq
+      const syncedBefore = b.synced.length
+      const floorBefore = b.client.manifestSeq
+
+      const r = await c.call()
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain('push conflict')
+      expect(r.text).toContain('seq 1')
+      expect(r.text).toContain(`seq ${remoteSeq}`)
+      expect(r.text).toMatch(/nothing was uploaded/i)
+      // A conflicted call never persists a new floor.
+      expect(b.synced.length).toBe(syncedBefore)
+      // session_push reads the remote manifest first (to read the mirror
+      // index), so only that tool adopts the seq in memory; its persisted
+      // floor stays unchanged and the push still conflicts.
+      if (c.name === 'session_push') {
+        expect(b.client.manifestSeq).toBe(remoteSeq)
+      } else {
+        expect(b.client.manifestSeq).toBe(floorBefore)
+      }
+    }
+
+    // Nothing the failed calls tried to write reached the store.
+    const stored = await a.tools.list()
+    expect(stored.text).toContain('memory/note.md')
+    expect(stored.text).not.toContain('config/settings.json')
+    expect(stored.text).not.toContain('grants/g1.json')
+    expect(stored.text).not.toContain('sessions/sess-1/')
+    expect(stored.text).not.toContain('memory/user/a-fact.md')
+    const note = await a.tools.get('memory/note.md')
+    expect(note.text).toContain('v1')
+    expect(note.text).not.toContain('from B')
+  })
+})
 
 describe('refusals and the stdout boundary', () => {
   test('the pre-encryption secret scan blocks a save (SN-110)', async () => {

@@ -44,6 +44,31 @@ bun run bin/signet.ts mcp
 bun run bin/signet-check.ts --target http://localhost:8080
 ```
 
+## Concurrent pushes
+
+`signet push <dir>` and the write tools of `signet mcp` check the manifest
+sequence this machine last verified against the store before they upload.
+If another machine pushed first, the command or tool returns a conflict
+error and writes nothing. The error names both sequences: the one this
+machine expected and the one the store holds.
+
+The guarded MCP write tools are `signet_save`, `signet_learn`,
+`signet_delete`, `signet_config_set`, `signet_grant_record`, and
+`signet_session_push`.
+
+To resolve a conflict from the CLI, pull the newer state into a separate
+directory, merge it into your state, then push again:
+
+```bash
+signet pull ./remote-state
+# merge ./remote-state into ./state-dir
+signet push ./state-dir
+```
+
+From `signet mcp`, call `signet_recall` to read and adopt the newer state,
+reapply your change, then call the same write tool again. A retry without a
+re-read fails with the same conflict.
+
 ## S3 store
 
 Set `STORE=s3` to keep state in an S3-compatible bucket (Tigris, R2, AWS S3,

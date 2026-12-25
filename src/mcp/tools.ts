@@ -23,11 +23,16 @@
  *     rotations, the signed manifest); the tools refuse to write or delete
  *     under it rather than let a tool call clobber the signet's root of
  *     trust.
+ *
+ * Write tools also pass the manifest seq this process last verified as
+ * `expectedSeq`. If another machine pushed first, the write fails with a
+ * conflict error instead of overwriting the newer state.
  */
 
 import type { PullResult, PushResult } from '../client/client.ts'
 import {
   MANIFEST_ENTRY_KEY,
+  SignetConflictError,
   SignetDecryptError,
   SignetHttpError,
   SignetIntegrityError,
@@ -57,9 +62,12 @@ export type ToolResult = { text: string; isError?: boolean }
  * tools without a live server; the real client still has to satisfy it.
  */
 export type SignetToolClient = {
-  push(entries: Record<string, string>, opts?: { deletions?: string[] }): Promise<PushResult>
+  push(
+    entries: Record<string, string>,
+    opts?: { deletions?: string[]; expectedSeq?: number },
+  ): Promise<PushResult>
   /** The only write path for grants (SN-062); validates the SN-060 record. */
-  recordGrant(grant: Grant): Promise<PushResult>
+  recordGrant(grant: Grant, opts?: { expectedSeq?: number }): Promise<PushResult>
   pull(): Promise<PullResult>
   hashes(): Promise<Record<string, string>>
   readEntry(entryKey: string): Promise<string | null>
@@ -150,6 +158,9 @@ function renderError(action: string, e: unknown, tail: string): string {
   }
   if (e instanceof SignetDecryptError) {
     return `${action} failed: a stored entry did not decrypt with this passphrase (${bounded(e.entryKey, 120)}). The passphrase this process holds is probably not the one the signet was created with; tell the user rather than writing over the signet. ${tail}`
+  }
+  if (e instanceof SignetConflictError) {
+    return `${action} refused: push conflict - this session expected manifest seq ${e.expectedSeq}, but the store is at seq ${e.remoteSeq}. Another machine or writer committed first, so nothing was uploaded. Re-read with signet_recall to adopt the newer state, reapply your change on top of it, then try again. ${tail}`
   }
   if (e instanceof SignetSkippedError) {
     const reasons = e.skipped
@@ -308,7 +319,10 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
       const refusal = writeRefusal(key)
       if (refusal) return fail(`Refused to save: ${refusal}`)
       try {
-        const r = await client.push({ [key]: withAmbientMemoryFields(key, content, opts) })
+        const r = await client.push(
+          { [key]: withAmbientMemoryFields(key, content, opts) },
+          { expectedSeq: client.manifestSeq },
+        )
         await sync()
         if (r.tombstoned.includes(key)) {
           return ok(
@@ -345,7 +359,7 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
               ...(type === 'project' && opts.workspaceScope ? { scope: opts.workspaceScope } : {}),
             },
           ],
-          { harness: harnessTag(opts.harnessName?.()) },
+          { harness: harnessTag(opts.harnessName?.()), expectedSeq: client.manifestSeq },
         )
         if (outcome.uploaded.length > 0 || outcome.unchanged.length > 0) await sync()
         const parts: string[] = []
@@ -533,7 +547,7 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
         )
       }
       try {
-        const r = await client.push({}, { deletions: [key] })
+        const r = await client.push({}, { deletions: [key], expectedSeq: client.manifestSeq })
         await sync()
         if (!r.deleted.includes(key)) {
           return ok(`nothing named "${key}" is stored; the signet is unchanged`)
@@ -583,7 +597,7 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
       const bad = keyError(entryKey)
       if (bad) return fail(bad)
       try {
-        const r = await client.push({ [entryKey]: value })
+        const r = await client.push({ [entryKey]: value }, { expectedSeq: client.manifestSeq })
         await sync()
         return ok(`saved "${entryKey}" in ${r.namespace} (manifest seq ${r.seq})`)
       } catch (e) {
@@ -616,7 +630,10 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
         )
       }
       try {
-        const r = await mirrorSession(client, sessionId, files, { scan: scanModeFromEnv() })
+        const r = await mirrorSession(client, sessionId, files, {
+          scan: scanModeFromEnv(),
+          expectedSeq: client.manifestSeq,
+        })
         await sync()
         const tombstone =
           r.tombstoned.length > 0
@@ -781,7 +798,7 @@ export function makeTools(client: SignetToolClient, opts: ToolOptions = {}) {
         )
       }
       try {
-        const r = await client.recordGrant(parsed.data)
+        const r = await client.recordGrant(parsed.data, { expectedSeq: client.manifestSeq })
         await sync()
         return ok(
           `recorded grant "${parsed.data.id}" at ${entryKey} (manifest seq ${r.seq}). This is a record only: no harness has applied it, and any consumer must re-confirm with the holder before honoring it (SN-061).`,

@@ -213,6 +213,8 @@ export type MirrorOptions = {
   chunkBytes?: number
   /** Scan mode for assembled file content. Default 'block'. */
   scan?: 'block' | 'warn' | 'off'
+  /** Require the store to be at this manifest sequence (concurrent-writer guard). */
+  expectedSeq?: number
 }
 
 export type MirrorOutcome = {
@@ -342,7 +344,10 @@ export async function mirrorSession(
     if (!expected.has(seq)) deletions.push(key)
   }
 
-  const result = await client.push(entries, { deletions })
+  const result = await client.push(entries, {
+    deletions,
+    ...(opts.expectedSeq !== undefined ? { expectedSeq: opts.expectedSeq } : {}),
+  })
   return {
     uploaded: result.uploaded,
     unchanged: result.unchanged,

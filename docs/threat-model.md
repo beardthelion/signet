@@ -248,8 +248,20 @@ execution (SPEC §1).
 - One holder governs a signet. There are no ACLs or sharing between holders
   (SPEC §1).
 - Concurrent pushes on different keys merge through the stale-base retry
-  (SN-083). On the same key, the later commit wins. Tombstones protect a
-  delete from a push that was formed before the delete (SN-084).
+  (SN-083) when a client calls `push` without a precondition. `signet push`
+  and the `signet mcp` write tools are stricter: they pass the manifest seq
+  this machine or process last verified (the custody floor) as
+  `expectedSeq`. If the store is at a different seq, the write fails with a
+  conflict error and uploads nothing, so stale local state cannot overwrite
+  another machine's newer state. The guarded MCP tools are `signet_save`,
+  `signet_learn`, `signet_delete`, `signet_config_set`,
+  `signet_grant_record`, and `signet_session_push`. The holder resolves a
+  conflict by pulling the newer state into a separate directory (CLI),
+  merging, then pushing again, or by recalling the newer state and
+  reapplying the change (MCP) (`docs/recovery.md`). On the same key, an
+  unguarded or direct client push still lets the later commit win.
+  Tombstones protect a delete from a push that was formed before the delete
+  (SN-084).
 - The reference server keeps nonces, bearer tokens, write locks, and rate
   limit buckets in memory. It targets one server instance. A restart drops
   tokens and nonces. Running more than one instance breaks the per-namespace
