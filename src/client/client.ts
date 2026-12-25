@@ -201,6 +201,22 @@ export class SignetPolicyError extends Error {
   }
 }
 
+/** The store moved to a different manifest seq before this push could write. */
+export class SignetConflictError extends Error {
+  constructor(
+    readonly namespace: string,
+    readonly expectedSeq: number,
+    readonly remoteSeq: number,
+  ) {
+    super(
+      `signet: push conflict for ${namespace}: this push expected manifest seq ${expectedSeq}, ` +
+        `but the store is at seq ${remoteSeq}. Another writer committed first; nothing was uploaded. ` +
+        'Pull the newer state into a separate directory, merge it, then push again.',
+    )
+    this.name = 'SignetConflictError'
+  }
+}
+
 /** A blob did not decrypt with this client's key or hash-check failed. */
 export class SignetDecryptError extends Error {
   constructor(
@@ -646,6 +662,10 @@ export class SignetClient {
    * A push that changes nothing sends no PUT and does not burn a manifest
    * seq. A `skipped` response from the server is surfaced as a thrown
    * SignetSkippedError - never a silent drop (SN-081).
+   *
+   * With `expectedSeq`, the push is conditional on the store still being at
+   * that manifest sequence. If another writer committed first, the push
+   * throws SignetConflictError before anything is uploaded.
    */
   async push(
     entries: Record<string, string>,
@@ -653,6 +673,8 @@ export class SignetClient {
       deletions?: string[]
       /** Sign the new manifest with this key instead of the active identity. */
       signer?: Identity
+      /** Require the store to be at this manifest sequence (concurrent-writer guard). */
+      expectedSeq?: number
     },
   ): Promise<PushResult> {
     for (const key of Object.keys(entries)) {
@@ -673,8 +695,10 @@ export class SignetClient {
    * This is the only client path that writes under `grants/`: the grant must
    * parse against the SN-060 vocabulary and its id must form a single flat
    * key segment. Recording stores a record only; nothing applies it (SN-061).
+   * With `expectedSeq`, recording is conditional on the store still being at
+   * that manifest sequence and throws SignetConflictError if it moved.
    */
-  async recordGrant(grant: Grant): Promise<PushResult> {
+  async recordGrant(grant: Grant, opts?: { expectedSeq?: number }): Promise<PushResult> {
     const parsed = Grant.safeParse(grant)
     if (!parsed.success) {
       const issues = parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')
@@ -692,7 +716,7 @@ export class SignetClient {
     if (!EntryKey.safeParse(entryKey).success) {
       throw new SignetPolicyError(`signet: refusing to record grant at invalid key ${entryKey}`)
     }
-    return this.pushUnchecked({ [entryKey]: `${JSON.stringify(parsed.data, null, 2)}\n` })
+    return this.pushUnchecked({ [entryKey]: `${JSON.stringify(parsed.data, null, 2)}\n` }, opts)
   }
 
   private async pushUnchecked(
@@ -701,6 +725,8 @@ export class SignetClient {
       deletions?: string[]
       /** Sign the new manifest with this key instead of the active identity. */
       signer?: Identity
+      /** Require the store to be at this manifest sequence (concurrent-writer guard). */
+      expectedSeq?: number
     },
   ): Promise<PushResult> {
     const manifestSigner = opts?.signer ?? this.identity
@@ -734,8 +760,13 @@ export class SignetClient {
     const maxAttempts = 4
     for (let attempt = 1; ; attempt++) {
       const [hashes, remote] = await Promise.all([this.hashesView(), this.remoteManifest()])
-      if (remote) this.adoptManifest(remote)
       const baseSeq = remote?.seq ?? 0
+      // Check before adopting: a conflicted push must not move this client's
+      // verified seq, or an unchanged retry would pass the guard without a read.
+      if (opts?.expectedSeq !== undefined && baseSeq !== opts.expectedSeq) {
+        throw new SignetConflictError(this.namespace, opts.expectedSeq, baseSeq)
+      }
+      if (remote) this.adoptManifest(remote)
       if (intentBase < 0) intentBase = baseSeq
 
       // The VERIFIED manifest is the only trusted map of what the store holds.

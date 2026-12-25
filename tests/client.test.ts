@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import {
   MANIFEST_ENTRY_KEY,
   SignetClient,
+  SignetConflictError,
   SignetDecryptError,
   SignetEntryMissing,
   SignetHttpError,
@@ -762,6 +763,85 @@ describe('wire failures surface honestly', () => {
     expect(r2.tombstoned).toHaveLength(0)
     const out = await a.pull()
     expect(out.entries['memory/x.md']).toBe('brought back\n')
+  })
+
+  test('a guarded push whose expected seq matches the store commits', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = clientFor(stub, id)
+    await a.init() // seq 1
+    const b = clientFor(stub, id)
+    const r = await b.push({ 'memory/a.md': 'from b\n' }, { expectedSeq: 1 })
+    expect(r.seq).toBe(2)
+    const out = await b.pull()
+    expect(out.entries['memory/a.md']).toBe('from b\n')
+  })
+
+  test('a guarded push on an older seq throws a conflict error and uploads nothing', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = clientFor(stub, id)
+    const b = clientFor(stub, id)
+    await a.init() // seq 1
+    await a.push({ 'memory/a.md': 'from a\n' }) // seq 2
+    const putsBefore = stub.requests().filter(r => r.startsWith('PUT ')).length
+    try {
+      await b.push({ 'memory/a.md': 'from b\n' }, { expectedSeq: 1 })
+      expect.unreachable('push should have thrown')
+    } catch (err) {
+      expect(err).toBeInstanceOf(SignetConflictError)
+      const conflict = err as SignetConflictError
+      expect(conflict.namespace).toBe(a.namespace)
+      expect(conflict.expectedSeq).toBe(1)
+      expect(conflict.remoteSeq).toBe(2)
+      expect(conflict.message).toMatch(/push conflict/)
+      expect(conflict.message).toContain('seq 1')
+      expect(conflict.message).toContain('seq 2')
+      expect(conflict.message).toMatch(/nothing was uploaded/)
+    }
+    expect(stub.requests().filter(r => r.startsWith('PUT ')).length).toBe(putsBefore)
+    // The conflict did not adopt the newer remote seq, so an unchanged
+    // retry still conflicts until a read or pull moves the floor.
+    expect(b.manifestSeq).toBe(0)
+    await expect(b.push({ 'memory/a.md': 'from b\n' }, { expectedSeq: 1 })).rejects.toBeInstanceOf(
+      SignetConflictError,
+    )
+    const out = await b.pull()
+    expect(out.entries['memory/a.md']).toBe('from a\n')
+  })
+
+  test('a guarded push with no local changes still reports a stale seq as conflict', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = clientFor(stub, id)
+    await a.init() // seq 1
+    await a.push({ 'memory/a.md': 'a\n' }) // seq 2
+    const b = clientFor(stub, id)
+    await expect(b.push({}, { expectedSeq: 1 })).rejects.toBeInstanceOf(SignetConflictError)
+  })
+
+  test('a guarded push that loses a 409 race surfaces conflict and does not overwrite', async () => {
+    const stub = makeStub()
+    const id = generateIdentity()
+    const a = clientFor(stub, id)
+    const b = clientFor(stub, id)
+    await a.init() // seq 1
+    // B reads seq 1 and builds its PUT; A commits seq 2 before B's PUT lands.
+    stub.tripNextPut(async () => {
+      await a.push({ 'memory/a.md': 'from a\n' })
+    })
+    try {
+      await b.push({ 'memory/a.md': 'from b\n' }, { expectedSeq: 1 })
+      expect.unreachable('push should have thrown')
+    } catch (err) {
+      expect(err).toBeInstanceOf(SignetConflictError)
+      expect((err as SignetConflictError).expectedSeq).toBe(1)
+      expect((err as SignetConflictError).remoteSeq).toBe(2)
+    }
+    // Only the attempt that matched the expected seq was adopted.
+    expect(b.manifestSeq).toBe(1)
+    const out = await b.pull()
+    expect(out.entries['memory/a.md']).toBe('from a\n')
   })
 
   test('401 -> re-auth + retry is transparent', async () => {

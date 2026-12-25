@@ -186,11 +186,22 @@ async function cmdInit(force: boolean): Promise<void> {
   try {
     await client.init()
     console.log(`published signet to ${process.env.SIGNET_URL ?? DEFAULT_URL}`)
+    // Record the first manifest seq so the next `signet push` has the right
+    // expected base for its conflict guard.
+    secrets.manifestSeqs[client.namespace] = client.manifestSeq
+    await saveCustody(secrets)
   } catch (err) {
-    console.error(
-      `warning: custody is saved but the initial publish failed: ${(err as Error).message}\n` +
-        'A later `signet push` will publish it.',
-    )
+    if (client.manifestSeq > 0) {
+      console.error(
+        `warning: the initial publish succeeded, but saving its manifest seq in custody failed: ${(err as Error).message}\n` +
+          'Run `signet pull <dir>` to record the current seq before pushing.',
+      )
+    } else {
+      console.error(
+        `warning: custody is saved but the initial publish failed: ${(err as Error).message}\n` +
+          'A later `signet push` will publish it.',
+      )
+    }
   }
   console.log(`genesis DID: ${identity.did}`)
   console.log(`namespace:   ${namespaceFor(identity.did)}`)
@@ -204,7 +215,10 @@ async function cmdInit(force: boolean): Promise<void> {
 async function cmdPush(dir: string): Promise<void> {
   const { client, secrets } = await makeClient()
   const entries = await readSignetDir(dir)
-  const r = await client.push(entries)
+  // Refuse to overwrite a newer remote state this machine has not seen. A
+  // conflict leaves the store and the local seq floor untouched.
+  const expectedSeq = secrets.manifestSeqs[client.namespace] ?? 0
+  const r = await client.push(entries, { expectedSeq })
   await recordSeq(client, secrets)
   console.log(
     `pushed ${r.namespace}: ${r.uploaded.length} uploaded, ${r.unchanged.length} unchanged -> manifest seq ${r.seq}`,
