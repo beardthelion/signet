@@ -138,6 +138,12 @@ export type PushResult = {
   unchanged: string[]
   deleted: string[]
   /**
+   * Existing keys whose stored plaintext differs from the value this push
+   * replaced it with. New keys, unchanged values, and deletions are not
+   * listed.
+   */
+  overwritten: string[]
+  /**
    * Writes skipped because a deletion tombstone recorded after this push's
    * intent-base outranks them (SN-084). Re-read and re-add to override.
    */
@@ -675,6 +681,8 @@ export class SignetClient {
       signer?: Identity
       /** Require the store to be at this manifest sequence (concurrent-writer guard). */
       expectedSeq?: number
+      /** Called before upload with existing keys this push replaces with a different value. */
+      onOverwrite?: (entryKeys: string[]) => void
     },
   ): Promise<PushResult> {
     for (const key of Object.keys(entries)) {
@@ -727,6 +735,8 @@ export class SignetClient {
       signer?: Identity
       /** Require the store to be at this manifest sequence (concurrent-writer guard). */
       expectedSeq?: number
+      /** Called before upload with existing keys this push replaces with a different value. */
+      onOverwrite?: (entryKeys: string[]) => void
     },
   ): Promise<PushResult> {
     const manifestSigner = opts?.signer ?? this.identity
@@ -798,6 +808,7 @@ export class SignetClient {
       const uploaded: string[] = []
       const unchanged: string[] = []
       const tombstoned: string[] = []
+      const overwriteCandidates: { key: string; plaintext: string }[] = []
       // The next manifest's entry map starts from the verified manifest's
       // entries - never from the unsigned view.
       const nextHashes: Record<string, string> = { ...remoteEntries }
@@ -818,9 +829,26 @@ export class SignetClient {
           unchanged.push(entryKey)
           continue
         }
+        if (!deletionSet.has(entryKey) && remoteEntries[entryKey] !== undefined) {
+          overwriteCandidates.push({ key: entryKey, plaintext })
+        }
         nextHashes[entryKey] = hash
         toUpload[entryKey] = b64
         uploaded.push(entryKey)
+      }
+
+      // A key that already exists with a different plaintext is replaced by
+      // this push. Decrypt the stored value so a hash difference after a key
+      // change is not reported as an overwrite when the value is the same.
+      const overwritten: string[] = []
+      if (overwriteCandidates.length > 0) {
+        const prior = await this.fetchEntries(
+          remoteEntries,
+          overwriteCandidates.map(c => c.key),
+        )
+        for (const c of overwriteCandidates) {
+          if (prior[c.key] !== c.plaintext) overwritten.push(c.key)
+        }
       }
 
       const seq = baseSeq + 1
@@ -844,9 +872,12 @@ export class SignetClient {
           uploaded,
           unchanged,
           deleted: [],
+          overwritten,
           tombstoned,
         }
       }
+
+      if (overwritten.length > 0) opts?.onOverwrite?.(overwritten)
 
       const { plaintext: manifestPlaintext, canonical: manifestCanonical } = this.signManifest(
         nextHashes,
@@ -909,6 +940,7 @@ export class SignetClient {
         uploaded,
         unchanged,
         deleted: result.deleted ?? [],
+        overwritten,
         tombstoned,
       }
     }

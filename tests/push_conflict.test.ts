@@ -192,4 +192,55 @@ describe('signet push conflict guard (CLI)', () => {
       server.kill()
     }
   }, 120_000)
+
+  test('a push that replaces an existing key prints an overwrite warning', async () => {
+    const base = scratch()
+    const dataDir = join(base, 'store')
+    const server = await startServer(dataDir)
+    try {
+      const url = `http://127.0.0.1:${server.port}`
+      const home = join(base, 'home')
+      const env = childEnv({ SIGNET_URL: url, SIGNET_HOME: home, SIGNET_DATA_DIR: dataDir })
+      const init = await runCli(['init'], env)
+      if (init.code !== 0) console.error(init.stderr)
+      expect(init.code).toBe(0)
+
+      const dir = join(base, 'state')
+      mkdirSync(join(dir, 'memory'), { recursive: true })
+      writeFileSync(join(dir, 'memory', 'note.md'), 'v1\n')
+      const first = await runCli(['push', dir], env)
+      if (first.code !== 0) console.error(first.stderr)
+      expect(first.code).toBe(0)
+      expect(first.stderr).not.toContain('replaces the value')
+
+      // Replacing the stored value with a different one warns and names the key.
+      writeFileSync(join(dir, 'memory', 'note.md'), 'v2\n')
+      const second = await runCli(['push', dir], env)
+      if (second.code !== 0) console.error(second.stderr)
+      expect(second.code).toBe(0)
+      expect(second.stdout).toContain('manifest seq 3')
+      expect(second.stderr).toContain(
+        'warning: this push replaces the value of 1 existing key: memory/note.md',
+      )
+
+      // Pushing the same value again, or adding a new key, is not an overwrite.
+      const same = await runCli(['push', dir], env)
+      expect(same.code).toBe(0)
+      expect(same.stderr).not.toContain('replaces the value')
+      writeFileSync(join(dir, 'memory', 'other.md'), 'other\n')
+      const added = await runCli(['push', dir], env)
+      if (added.code !== 0) console.error(added.stderr)
+      expect(added.code).toBe(0)
+      expect(added.stderr).not.toContain('replaces the value')
+
+      const check = join(base, 'check')
+      const pull = await runCli(['pull', check], env)
+      if (pull.code !== 0) console.error(pull.stderr)
+      expect(pull.code).toBe(0)
+      expect(readFileSync(join(check, 'memory', 'note.md'), 'utf8')).toBe('v2\n')
+      expect(readFileSync(join(check, 'memory', 'other.md'), 'utf8')).toBe('other\n')
+    } finally {
+      server.kill()
+    }
+  }, 120_000)
 })

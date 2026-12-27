@@ -441,6 +441,47 @@ describe('init + push/pull round-trip', () => {
     expect(second.uploaded).toEqual([])
   })
 
+  test('push reports an existing key whose value it replaces', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    await client.push({
+      'memory/keep.md': 'keep\n',
+      'memory/edit.md': 'v1\n',
+      'memory/drop.md': 'gone\n',
+    })
+    const seen: string[][] = []
+    const r = await client.push(
+      {
+        'memory/keep.md': 'keep\n',
+        'memory/edit.md': 'v2\n',
+        'memory/new.md': 'new\n',
+      },
+      { deletions: ['memory/drop.md'], onOverwrite: keys => seen.push(keys) },
+    )
+    // Only the key whose stored value changed is an overwrite. An unchanged
+    // value, a new key, and a deletion are not.
+    expect(r.overwritten).toEqual(['memory/edit.md'])
+    expect(r.unchanged).toEqual(['memory/keep.md'])
+    expect(r.uploaded).toContain('memory/edit.md')
+    expect(r.uploaded).toContain('memory/new.md')
+    expect(seen).toEqual([['memory/edit.md']])
+    const out = await client.pull()
+    expect(out.entries['memory/edit.md']).toBe('v2\n')
+  })
+
+  test('a push with no replaced value fires no overwrite callback', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    await client.push({ 'memory/a.md': 'a\n' })
+    const seen: string[][] = []
+    const r = await client.push(
+      { 'memory/a.md': 'a\n', 'memory/b.md': 'b\n' },
+      { onOverwrite: keys => seen.push(keys) },
+    )
+    expect(r.overwritten).toEqual([])
+    expect(seen).toEqual([])
+  })
+
   test('an invalid entry key is rejected client-side before any request', async () => {
     const stub = makeStub()
     const client = clientFor(stub, generateIdentity())

@@ -69,6 +69,19 @@ From `signet mcp`, call `signet_recall` to read and adopt the newer state,
 reapply your change, then call the same write tool again. A retry without a
 re-read fails with the same conflict.
 
+## Overwrite warning
+
+`signet push <dir>` compares each entry it will upload with the stored
+value. When an existing key would be replaced with a different value, the
+command prints a warning to stderr and names the key:
+
+```
+warning: this push replaces the value of 1 existing key: memory/note.md
+```
+
+The push still finishes. A new key, an unchanged value, and a deletion do
+not warn. See [docs/recovery.md](docs/recovery.md) for details.
+
 ## S3 store
 
 Set `STORE=s3` to keep state in an S3-compatible bucket (Tigris, R2, AWS S3,

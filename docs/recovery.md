@@ -74,6 +74,26 @@ The store keeps the other device's entries until your merged push replaces
 the keys you changed. The same conflict error appears when two pushes race
 and the second writer finds the store at a newer seq.
 
+## Push overwrite warning
+
+`signet push <dir>` prints a warning to stderr before it uploads when an
+entry in `<dir>` replaces a different value stored under the same key:
+
+```
+warning: this push replaces the value of 1 existing key: memory/note.md
+```
+
+The warning lists every replaced key. The push still finishes, and the store
+keeps the new value. The check decrypts the stored value and compares it
+with the local value, so these cases do not warn:
+
+- a new key that the store does not hold yet
+- a key with the same value as the stored value (the push leaves it unchanged)
+- a key removed by a deletion
+
+A guarded push that conflicts warns about nothing, because it uploads
+nothing.
+
 ## Anti-rollback lockout (store restored from an older backup)
 
 The client persists the highest manifest seq it has verified

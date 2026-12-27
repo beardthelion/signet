@@ -218,7 +218,15 @@ async function cmdPush(dir: string): Promise<void> {
   // Refuse to overwrite a newer remote state this machine has not seen. A
   // conflict leaves the store and the local seq floor untouched.
   const expectedSeq = secrets.manifestSeqs[client.namespace] ?? 0
-  const r = await client.push(entries, { expectedSeq })
+  const r = await client.push(entries, {
+    expectedSeq,
+    onOverwrite: keys => {
+      console.error(
+        `warning: this push replaces the value of ${keys.length} existing ` +
+          `key${keys.length === 1 ? '' : 's'}: ${keys.join(', ')}`,
+      )
+    },
+  })
   await recordSeq(client, secrets)
   console.log(
     `pushed ${r.namespace}: ${r.uploaded.length} uploaded, ${r.unchanged.length} unchanged -> manifest seq ${r.seq}`,

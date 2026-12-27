@@ -260,8 +260,10 @@ execution (SPEC §1).
   merging, then pushing again, or by recalling the newer state and
   reapplying the change (MCP) (`docs/recovery.md`). On the same key, an
   unguarded or direct client push still lets the later commit win.
-  Tombstones protect a delete from a push that was formed before the delete
-  (SN-084).
+  `signet push` prints a stderr warning that names each existing key whose
+  stored value it replaces with a different value, but it does not refuse
+  the write. Tombstones protect a delete from a push that was formed before
+  the delete (SN-084).
 - The reference server keeps nonces, bearer tokens, write locks, and rate
   limit buckets in memory. It targets one server instance. A restart drops
   tokens and nonces. Running more than one instance breaks the per-namespace
