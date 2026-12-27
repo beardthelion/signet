@@ -31,7 +31,7 @@ plaintext.
 | Other people and unauthenticated clients | Untrusted | Need a bearer token bound to an authorized DID for the namespace (SN-090). |
 | Agent, harness, and model | Semitrusted | Receives plaintext by design when it reads the signet. Can write entries through the tools it is given. |
 | Previous signing key holder | Authorized to rotate | Control of the previous key is the whole authorization for a rotation (SN-051). After a re-key presents its chain, the previous key is retired at the server (SN-104). |
-| Previous passphrase holder | Untrusted | Can decrypt old ciphertext that a store still keeps. Cannot decrypt state after `signet rekey` (SN-104). |
+| Previous passphrase holder | Untrusted | Can decrypt old ciphertext that a store or its backend history still keeps. Cannot decrypt state after `signet rekey` (SN-104). |
 
 This model assumes the holder's machine and OS are not compromised, the OS
 keychain works as designed, the Bun runtime and dependencies are not
@@ -148,8 +148,10 @@ If the passphrase leaks, an attacker can decrypt every ciphertext they have,
 including old ciphertext that the store kept. The store can keep old blobs:
 the reference server removes blobs that the live manifest no longer names
 after a commit (`reclaim` in `src/server/signet.ts`), but it cannot force a
-backend that keeps history to erase them. The S3 adapter reports its delete
-as `erases`, so that claim depends on the bucket policy (for example,
+store that keeps deleted bytes, or a backend that keeps history, to erase
+them. A store whose delete keeps bytes reports `erasure: "retains"`, and
+`signet rekey` prints a warning. The S3 adapter reports its delete as
+`erases`, so that claim depends on the bucket policy (for example,
 versioning off).
 
 Signing-key rotation replaces the signing key only. It does not derive a new
@@ -160,11 +162,14 @@ publish, signs the new manifest with a successor signing key, and presents
 the extended rotation chain so the old signing key retires. The old
 passphrase cannot decrypt the current entries or manifest.
 
-The limit is history. Re-keying overwrites blobs that share the same entry
-key, but a store or backend that keeps old versions still holds ciphertext
-the leaked passphrase can decrypt. The reference server reclaims unreferenced
-blobs, yet an S3 bucket with versioning on keeps old versions until they are
-deleted. `docs/recovery.md` explains when to start a new signet instead.
+The limit is history. A re-key writes a new blob for every entry, and the
+reference server purges the superseded blobs after the new manifest commits
+(`reclaim`), so a filesystem store no longer holds ciphertext the old
+passphrase can decrypt. A backend that keeps history does: an S3 bucket with
+versioning on keeps old versions until they are deleted, and backups or
+snapshots keep their copies. A store that reports `erasure: retains` keeps
+deleted blobs, and `signet rekey` prints a warning for it.
+`docs/recovery.md` explains when to start a new signet instead.
 
 ### Rotation retires the old manifest signing key
 

@@ -193,11 +193,21 @@ Limits and aftermath:
 - The re-key moves the old signing key out of authority. The old key can no
   longer push or pull after the chain is presented.
 - The old passphrase cannot decrypt the current entries or manifest.
-- The old passphrase can still decrypt any old ciphertext that the store,
-  or its backend history, still holds. The reference server deletes blobs
-  the new manifest no longer names (`reclaim`), but an S3 bucket with
-  versioning on can keep old versions. To remove that exposure, delete old
-  versions in the bucket or move to a fresh namespace and bucket.
+- A finished re-key deletes the old ciphertext from the reference store.
+  The re-key writes a new blob for every entry. After the new manifest
+  commits, the server purges every blob the old manifest named that the new
+  manifest dropped (`reclaim`), including the old entries and the old signed
+  manifest. This does not depend on a list of the blob directory: the
+  server deletes the blob paths the previous manifest named. When the store
+  can list, the server also sweeps unreferenced blobs. If a delete or list
+  fails, the server logs `reclaim_failed` and the next write tries again.
+- The limit is backend history. A store or backend that keeps old versions
+  still holds old ciphertext: an S3 bucket with versioning on keeps old
+  versions until they are deleted, and backups or snapshots keep their
+  copies. A store that reports `erasure: "retains"` does not erase deleted
+  blobs; `signet rekey` prints a warning when it sees that. To remove that
+  exposure, delete old versions in the bucket or move to a fresh namespace
+  and bucket.
 - A re-key uploads every entry in one PUT. A signet larger than the server's
   request body cap (`SIGNET_MAX_BODY_BYTES`, 48 MiB by default) is refused
   with `payload_too_large`; nothing changes on the server.

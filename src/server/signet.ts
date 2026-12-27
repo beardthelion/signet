@@ -19,7 +19,14 @@ import { withLock } from './lock.ts'
 import { logJsonLine } from './log.ts'
 import { namespaceSlug, sha256Hex, validateEntryKey } from './namespace.ts'
 import { caps, checkProjectedCaps } from './quota.ts'
-import { blobPath, blobPrefix, type Erasure, getStore, manifestPath } from './store/blob.ts'
+import {
+  type BlobStore,
+  blobPath,
+  blobPrefix,
+  type Erasure,
+  getStore,
+  manifestPath,
+} from './store/blob.ts'
 
 /** Thrown when a namespace's manifest cannot be parsed. Surfaces as HTTP 503. */
 export class UnreadableManifestError extends Error {
@@ -272,6 +279,11 @@ export async function upsert(
     // Defer all mutations so a cap breach can reject the whole request.
     const blobWrites: { path: string; bytes: Uint8Array }[] = []
     const touched = new Set<string>()
+    // Blob paths the current manifest names, captured before the projection.
+    // A re-key replaces every one of them; the new manifest commits first and
+    // then these old-key blobs are purged, even if the store cannot list.
+    const previousBlobs = new Set<string>()
+    for (const meta of Object.values(m.entries)) previousBlobs.add(blobPath(nsSlug, meta.hash))
 
     // Deletions first (projected; store.delete deferred to commit).
     for (const key of req.deletions ?? []) {
@@ -330,7 +342,7 @@ export async function upsert(
       await Promise.all(blobWrites.map(w => store.put(w.path, w.bytes)))
       await writeManifest(nsSlug, m)
 
-      await reclaim(nsSlug, m)
+      await reclaim(nsSlug, m, previousBlobs, store)
     }
 
     return {
@@ -348,31 +360,60 @@ export async function upsert(
 }
 
 /**
- * Delete ciphertext no visible manifest names.
+ * Purge ciphertext no visible manifest names.
  *
- * Driven by a listing rather than by the keys this request touched, because
- * the orphans that matter are the ones no key can reach: a write that died
- * before publishing left blobs the next manifest never mentions, and a delete
- * whose collection failed removed the key from the manifest, so nothing can
- * name its hash again. Sweeping the namespace's blob directory against the
- * live hash set finds both.
+ * Two passes. The first deletes the blob paths the previous manifest named
+ * that the new manifest dropped - on a re-key, every old-key blob and the
+ * old signed manifest. That pass needs no listing, so a store whose list is
+ * denied or broken still loses the superseded ciphertext. The second sweeps
+ * the namespace's blob directory against the live hash set for orphans no
+ * manifest ever named: a write that died before publishing, or a delete
+ * whose collection failed on an earlier request.
  *
  * Never throws. This runs after the write is durable and collects garbage
  * already invisible to every reader, so a store hiccup here must not turn a
- * landed write into a failure. Single-instance only, like the lock it runs
- * under.
+ * landed write into a failure. One failed delete does not stop the rest.
+ * Single-instance only, like the lock it runs under.
  */
-async function reclaim(nsSlug: string, m: Manifest): Promise<void> {
+async function reclaim(
+  nsSlug: string,
+  m: Manifest,
+  previous: ReadonlySet<string>,
+  store: BlobStore,
+): Promise<void> {
   try {
-    const store = getStore()
     const live = new Set<string>()
     for (const meta of Object.values(m.entries)) live.add(blobPath(nsSlug, meta.hash))
-    const orphans = (await store.list(blobPrefix(nsSlug))).filter(p => !live.has(p))
-    await Promise.all(orphans.map(p => store.delete(p)))
+    const doomed = new Set<string>()
+    for (const p of previous) if (!live.has(p)) doomed.add(p)
+    let listFailure: unknown = null
+    try {
+      for (const p of await store.list(blobPrefix(nsSlug))) if (!live.has(p)) doomed.add(p)
+    } catch (err) {
+      listFailure = err
+    }
+    let deleteFailure: unknown = null
+    await Promise.all(
+      [...doomed].map(async p => {
+        try {
+          await store.delete(p)
+        } catch (err) {
+          deleteFailure ??= err
+        }
+      }),
+    )
+    const failure = deleteFailure ?? listFailure
+    if (failure) {
+      // The slug is what makes this actionable: without it an operator only
+      // knows collection failed somewhere. It is already every storage path's
+      // own directory name, so it discloses nothing a reader of the store lacks.
+      logEvent({
+        event: 'reclaim_failed',
+        nsSlug,
+        reason: (failure as Error)?.constructor?.name ?? 'unknown',
+      })
+    }
   } catch (err) {
-    // The slug is what makes this actionable: without it an operator only
-    // knows collection failed somewhere. It is already every storage path's
-    // own directory name, so it discloses nothing a reader of the store lacks.
     logEvent({
       event: 'reclaim_failed',
       nsSlug,

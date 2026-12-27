@@ -162,6 +162,11 @@ export type RekeyResult = {
   chain: RotationAttestation[]
   /** The manifest seq this re-key published. */
   seq: number
+  /**
+   * The store's delete behavior, as the re-key publish reported it.
+   * `retains` means superseded ciphertext can stay in the store.
+   */
+  erasure: 'erases' | 'retains'
   /** Entry keys re-encrypted under the new key (includes the attestation). */
   rekeyed: string[]
   /** Entries the store refused; they are not named in the new manifest. */
@@ -1279,8 +1284,10 @@ export class SignetClient {
       }
       const result = JSON.parse(res.raw) as {
         base?: string
+        erasure?: unknown
         skipped?: { key: string; reason: string }[]
       }
+      const erasure = result.erasure === 'retains' ? 'retains' : 'erases'
       const skipped = result.skipped ?? []
       let lastCanonical = signedManifest.canonical
       if (skipped.length) {
@@ -1324,6 +1331,7 @@ export class SignetClient {
         attestation,
         chain: this.attestations,
         seq: nextSeq,
+        erasure,
         rekeyed: Object.keys(nextEntries),
         skipped,
         chainPublished,

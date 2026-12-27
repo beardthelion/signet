@@ -142,6 +142,8 @@ function makeStub() {
   /** Requests still to answer 429 before serving normally. */
   let rateLimited = 0
   let rateLimitAll = false
+  /** Whether the stub store erases replaced blobs (like fs/s3 reference stores). */
+  let erasure: 'erases' | 'retains' = 'erases'
   /** Every request seen, as `METHOD path`. */
   const requestLog: string[] = []
 
@@ -284,11 +286,20 @@ function makeStub() {
         accepted.push(key)
       }
       manifests.set(ns, m)
+      // The reference server purges blobs the live manifest no longer names
+      // after a commit. A retaining store keeps them.
+      if (erasure === 'erases') {
+        const live = new Set([...m.entries()].map(([, v]) => v.hash))
+        for (const key of [...blobs.keys()]) {
+          if (!key.startsWith(`${ns}|`)) continue
+          if (!live.has(key.slice(ns.length + 1))) blobs.delete(key)
+        }
+      }
       const nextHashes = Object.fromEntries([...m.entries()].map(([k, v]) => [k, v.hash]))
       return json({
         namespace: ns,
         base: stubManifestHash(nextHashes),
-        erasure: 'erases',
+        erasure,
         accepted,
         deleted,
         skipped,
@@ -305,6 +316,10 @@ function makeStub() {
     tokens,
     /** Forget every presented rotation chain (as if the server never stored it). */
     forgetChains: () => chains.clear(),
+    /** Make the stub store report `erasure` on PUT (and keep blobs when retaining). */
+    setErasure: (value: 'erases' | 'retains') => {
+      erasure = value
+    },
     /** The rotation chain the server currently holds for a genesis DID. */
     getChain: (genesis: string) => chains.get(genesis),
     /** Force the next PUT to answer 409 stale_base; `effect` runs as it fires. */
@@ -609,8 +624,12 @@ describe('integrity - fail closed (SN-041)', () => {
     const client = clientFor(stub, id)
     await client.push({ 'memory/a.md': 'v1\n' })
     const oldHash = stub.hashOf(ns, MANIFEST_ENTRY_KEY)!
+    // A hostile store keeps history: save the seq-1 manifest blob, because
+    // the next push purges it the way the reference server does.
+    const oldBlob = stub.blobs.get(`${ns}|${oldHash}`)!
     await client.push({ 'memory/a.md': 'v2\n' }) // seq 2 verified
     // Store replays the seq-1 manifest.
+    stub.blobs.set(`${ns}|${oldHash}`, oldBlob)
     stub.repointEntry(ns, MANIFEST_ENTRY_KEY, oldHash)
     await expect(client.pull()).rejects.toThrow(/rolled back/)
   })
@@ -1007,9 +1026,11 @@ describe('re-key (SN-104)', () => {
     const ns = client.namespace
     const before = await client.pull()
     const oldKey = deriveKey(PASS, ns)
+    const oldBlobKeys = [...stub.blobs.keys()].filter(k => k.startsWith(`${ns}|`))
 
     const r = await client.rekey(NEW_PASS)
     expect(r.seq).toBe(before.seq + 1)
+    expect(r.erasure).toBe('erases')
     expect(r.attestation.seq).toBe(1)
     expect(r.attestation.newDid).toBe(r.successor.did)
     expect(r.rekeyed).toContain('memory/a.md')
@@ -1030,6 +1051,10 @@ describe('re-key (SN-104)', () => {
       expect(() => decryptEntry(oldKey, key, b64)).toThrow()
       expect(() => decryptEntry(newKey, key, b64)).not.toThrow()
     }
+    // The store purged every superseded blob: no blob from the old state (all
+    // encrypted under the old key) is still stored, and only live blobs remain.
+    for (const key of oldBlobKeys) expect(stub.blobs.has(key)).toBe(false)
+    expect(stub.blobs.size).toBe(stored.size)
 
     // A fresh client with the successor identity, chain, and new passphrase
     // reads everything back. The manifest is signed by the successor, and
@@ -1063,6 +1088,21 @@ describe('re-key (SN-104)', () => {
     expect(pushed.seq).toBe(r.seq + 1)
     const after = await fresh.pull()
     expect(after.entries['memory/b.md']).toBe('after re-key\n')
+  })
+
+  test('reports a store that keeps deleted blobs', async () => {
+    const stub = makeStub()
+    stub.setErasure('retains')
+    const genesis = generateIdentity()
+    const client = clientFor(stub, genesis)
+    await client.init()
+    await client.push({ 'memory/a.md': 'alpha\n' })
+    const ns = client.namespace
+    const oldBlobKeys = [...stub.blobs.keys()].filter(k => k.startsWith(`${ns}|`))
+    const r = await client.rekey(NEW_PASS)
+    expect(r.erasure).toBe('retains')
+    // A retaining store cannot purge: the old ciphertext is still there.
+    for (const key of oldBlobKeys) expect(stub.blobs.has(key)).toBe(true)
   })
 
   test('refuses a matching or empty passphrase and a missing signet', async () => {

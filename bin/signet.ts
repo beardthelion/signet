@@ -361,6 +361,11 @@ async function cmdRekey(): Promise<void> {
   for (const s of r.skipped) {
     console.error(`warning: server skipped ${s.key} (${s.reason}); it is not in the new manifest`)
   }
+  if (r.erasure === 'retains') {
+    console.error(
+      'warning: this store keeps deleted blobs; the old ciphertext may still be in the store',
+    )
+  }
   console.log(`new passphrase (shown once - back it up now):\n\n  ${r.passphrase}\n`)
   console.log(
     'The old passphrase no longer decrypts the signet. Re-export now (`signet export <file>`) so backups and other devices carry the new secrets.',

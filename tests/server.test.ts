@@ -8,8 +8,12 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { handleRequest } from '../src/server/handler.ts'
+import { namespaceSlug } from '../src/server/namespace.ts'
 import { manifestHash } from '../src/server/signet.ts'
+import { type BlobStore, blobPath, getStore, setStore } from '../src/server/store/blob.ts'
 import { authed, identity, mustToken, nsPath } from './setup.ts'
 
 const b64 = (s: string) => Buffer.from(s).toString('base64')
@@ -246,6 +250,83 @@ describe('deletions', () => {
     ).json()) as Record<string, string>
     expect(Object.keys(hashes)).toEqual(['memory/b.md'])
     expect((await authed(token, 'GET', `${nsPath(id.namespace)}/memory/a.md`)).status).toBe(404)
+  })
+})
+
+describe('superseded ciphertext is purged (SN-104)', () => {
+  const bare = (hash: string) => hash.slice('sha256:'.length)
+  const hashesOf = async (token: string, namespace: string) =>
+    (await (await authed(token, 'GET', `${nsPath(namespace)}?view=hashes`)).json()) as Record<
+      string,
+      string
+    >
+  const blobsOnDisk = (namespace: string) =>
+    readdir(join(process.env.SIGNET_DATA_DIR!, 'ns', namespaceSlug(namespace), 'blobs'))
+
+  test('a full replacement, as a re-key publishes, leaves only the new blobs', async () => {
+    const id = identity('srv-purge')
+    const token = await mustToken(id)
+    await putOk(token, id.namespace, {
+      entries: {
+        'memory/a.md': b64('old-a'),
+        'config/settings.json': b64('old-config'),
+        'identity/manifest.json': b64('old-manifest'),
+      },
+    })
+    const oldHashes = await hashesOf(token, id.namespace)
+    await putOk(token, id.namespace, {
+      base: manifestHash(oldHashes),
+      entries: {
+        'memory/a.md': b64('new-a'),
+        'config/settings.json': b64('new-config'),
+        'identity/manifest.json': b64('new-manifest'),
+      },
+    })
+    const newHashes = await hashesOf(token, id.namespace)
+    const onDisk = (await blobsOnDisk(id.namespace)).sort()
+    expect(onDisk).toEqual(Object.values(newHashes).map(bare).sort())
+    for (const old of Object.values(oldHashes)) expect(onDisk).not.toContain(bare(old))
+  })
+
+  test('superseded blobs are purged when the store cannot list', async () => {
+    const id = identity('srv-purge-no-list')
+    const token = await mustToken(id)
+    const real = getStore()
+    const deleted: string[] = []
+    const noList: BlobStore = {
+      erasure: real.erasure,
+      describe: () => real.describe(),
+      get: path => real.get(path),
+      put: (path, bytes) => real.put(path, bytes),
+      delete: async path => {
+        deleted.push(path)
+        await real.delete(path)
+      },
+      list: async () => {
+        throw new Error('list is not permitted')
+      },
+    }
+    setStore(noList)
+    try {
+      await putOk(token, id.namespace, {
+        entries: { 'memory/a.md': b64('old-a'), 'identity/manifest.json': b64('old-manifest') },
+      })
+      const oldHashes = await hashesOf(token, id.namespace)
+      await putOk(token, id.namespace, {
+        base: manifestHash(oldHashes),
+        entries: { 'memory/a.md': b64('new-a'), 'identity/manifest.json': b64('new-manifest') },
+      })
+      const oldPaths = Object.values(oldHashes)
+        .map(hash => blobPath(namespaceSlug(id.namespace), hash))
+        .sort()
+      for (const oldPath of oldPaths) {
+        expect(await real.get(oldPath)).toBeNull()
+      }
+      // The purge came from the previous manifest's blob paths, not a list.
+      expect(deleted.sort()).toEqual(oldPaths)
+    } finally {
+      setStore(real)
+    }
   })
 })
 

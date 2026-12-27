@@ -9,10 +9,21 @@
  *     printed once on stderr, and the old passphrase stops working;
  *   - kill before commit: the pending record is discarded and the old
  *     passphrase and signing key stay active.
+ *
+ * Also checks the completed re-key purge: the old ciphertext blobs are gone
+ * from the store after the command finishes, and a store that reports that
+ * it keeps deleted blobs gets a warning.
  */
 
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -154,6 +165,69 @@ type StoredCustody = {
   pendingRekey?: { passphrase: string; pkcs8: string }
 }
 
+/** Every stored ciphertext blob in the fs data dir, by file name and bytes. */
+function blobFiles(dataDir: string): { name: string; bytes: Buffer }[] {
+  const out: { name: string; bytes: Buffer }[] = []
+  const nsRoot = join(dataDir, 'ns')
+  if (!existsSync(nsRoot)) return out
+  for (const slug of readdirSync(nsRoot)) {
+    const dir = join(nsRoot, slug, 'blobs')
+    if (!existsSync(dir)) continue
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith('.tmp-')) continue
+      out.push({ name, bytes: readFileSync(join(dir, name)) })
+    }
+  }
+  return out
+}
+
+/** Start a plain reference server; `erasure` overrides the PUT response field. */
+async function startServer(
+  dataDir: string,
+  erasure: 'erases' | 'retains' = 'erases',
+): Promise<{ port: string; kill: () => void }> {
+  const rewrite =
+    erasure === 'retains'
+      ? `    if (req.method === 'PUT' && res.ok) {\n` +
+        `      const body = await res.json()\n` +
+        `      return Response.json({ ...body, erasure: 'retains' })\n` +
+        `    }\n`
+      : ''
+  const script =
+    `const { handleRequest } = await import(${JSON.stringify(HANDLER)})\n` +
+    `const server = Bun.serve({\n` +
+    `  hostname: '127.0.0.1',\n` +
+    `  port: 0,\n` +
+    `  async fetch(req) {\n` +
+    `    const res = await handleRequest(req)\n` +
+    rewrite +
+    `    return res\n` +
+    `  },\n` +
+    `})\n` +
+    `console.log('test-server:port:' + server.port)\n`
+  const proc = Bun.spawn([BUN, '-e', script], {
+    cwd: REPO,
+    env: childEnv({ SIGNET_DATA_DIR: dataDir }),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const reader = proc.stdout.getReader()
+  const deadline = Date.now() + 15_000
+  let out = ''
+  while (!out.includes('test-server:port:') && Date.now() < deadline) {
+    const { value, done } = await reader.read()
+    if (done) break
+    out += new TextDecoder().decode(value)
+  }
+  reader.releaseLock()
+  const port = /test-server:port:(\d+)/.exec(out)?.[1]
+  if (!port) {
+    proc.kill()
+    throw new Error(`test server printed no port: ${out}`)
+  }
+  return { port, kill: () => proc.kill() }
+}
+
 describe('signet rekey crash recovery (CLI)', () => {
   test('an interrupted re-key that reached the store is finished by the next command', async () => {
     const base = scratch()
@@ -288,4 +362,88 @@ describe('signet rekey crash recovery (CLI)', () => {
       server.kill()
     }
   }, 120_000)
+})
+
+describe('signet rekey ciphertext purge (CLI)', () => {
+  test('a finished re-key removes the old ciphertext from the store', async () => {
+    const base = scratch()
+    const dataDir = join(base, 'store')
+    const home = join(base, 'home')
+    const server = await startServer(dataDir)
+    try {
+      const env = childEnv({
+        SIGNET_URL: `http://127.0.0.1:${server.port}`,
+        SIGNET_HOME: home,
+        SIGNET_DATA_DIR: dataDir,
+      })
+      const init = await runCli(['init'], env)
+      if (init.code !== 0) console.error(init.stderr)
+      expect(init.code).toBe(0)
+
+      const stateSrc = join(base, 'state-src')
+      mkdirSync(join(stateSrc, 'memory'), { recursive: true })
+      mkdirSync(join(stateSrc, 'config'), { recursive: true })
+      writeFileSync(join(stateSrc, 'memory', 'a.md'), 'alpha\n')
+      writeFileSync(join(stateSrc, 'config', 'settings.json'), '{"model":"m"}\n')
+      const push = await runCli(['push', stateSrc], env)
+      if (push.code !== 0) console.error(push.stderr)
+      expect(push.code).toBe(0)
+
+      const before = blobFiles(dataDir)
+      expect(before.length).toBeGreaterThan(0)
+
+      const rekey = await runCli(['rekey'], env)
+      if (rekey.code !== 0) console.error(rekey.stderr)
+      expect(rekey.code).toBe(0)
+
+      // No blob from the old state (all encrypted under the old key) remains,
+      // and none of the old ciphertext bytes are still in the store.
+      const after = blobFiles(dataDir)
+      expect(after.length).toBeGreaterThan(0)
+      const oldNames = new Set(before.map(f => f.name))
+      for (const f of after) expect(oldNames.has(f.name)).toBe(false)
+      const oldBytes = new Set(before.map(f => f.bytes.toString('base64')))
+      for (const f of after) expect(oldBytes.has(f.bytes.toString('base64'))).toBe(false)
+
+      // The re-keyed state still reads back under the new custody.
+      const out = join(base, 'out')
+      const pull = await runCli(['pull', out], env)
+      if (pull.code !== 0) console.error(pull.stderr)
+      expect(pull.code).toBe(0)
+      expect(readFileSync(join(out, 'memory', 'a.md'), 'utf8')).toBe('alpha\n')
+    } finally {
+      server.kill()
+    }
+  }, 60_000)
+
+  test('warns when the store reports that it keeps deleted blobs', async () => {
+    const base = scratch()
+    const dataDir = join(base, 'store')
+    const home = join(base, 'home')
+    const server = await startServer(dataDir, 'retains')
+    try {
+      const env = childEnv({
+        SIGNET_URL: `http://127.0.0.1:${server.port}`,
+        SIGNET_HOME: home,
+        SIGNET_DATA_DIR: dataDir,
+      })
+      const init = await runCli(['init'], env)
+      if (init.code !== 0) console.error(init.stderr)
+      expect(init.code).toBe(0)
+      const stateSrc = join(base, 'state-src')
+      mkdirSync(join(stateSrc, 'memory'), { recursive: true })
+      writeFileSync(join(stateSrc, 'memory', 'a.md'), 'alpha\n')
+      const push = await runCli(['push', stateSrc], env)
+      if (push.code !== 0) console.error(push.stderr)
+      expect(push.code).toBe(0)
+
+      const rekey = await runCli(['rekey'], env)
+      if (rekey.code !== 0) console.error(rekey.stderr)
+      expect(rekey.code).toBe(0)
+      expect(rekey.stderr).toContain('keeps deleted blobs')
+      expect(rekey.stderr).toContain('old ciphertext may still be in the store')
+    } finally {
+      server.kill()
+    }
+  }, 60_000)
 })

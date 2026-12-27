@@ -111,7 +111,10 @@ The server refuses to start when the bucket or either key is missing. Set
 - Identity is `did:key` (required) and `did:web` (optional). Key rotation uses
   signed successor attestations; the namespace stays bound to the genesis DID.
   If the passphrase leaks, `signet rekey` re-encrypts all state under a new
-  passphrase and rotates the signing key (SN-104). Key loss is total loss.
+  passphrase and rotates the signing key (SN-104). After the re-key commits,
+  the reference store purges the superseded ciphertext; a backend that keeps
+  history (for example S3 versioning) can still hold old copies. Key loss is
+  total loss.
 - Self-hostable by default on your own hardware or a VPS. A hosted service is
   a later stage, not a dependency.
 - Permission grants port as named records a consuming harness re-interprets
