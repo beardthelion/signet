@@ -294,7 +294,7 @@ describe('superseded ciphertext is purged (SN-104)', () => {
     const real = getStore()
     const deleted: string[] = []
     const noList: BlobStore = {
-      erasure: real.erasure,
+      erasure: () => real.erasure(),
       describe: () => real.describe(),
       get: path => real.get(path),
       put: (path, bytes) => real.put(path, bytes),

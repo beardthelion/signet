@@ -12,8 +12,6 @@ import { dirname, join, resolve, sep } from 'node:path'
 import type { BlobStore } from './blob.ts'
 
 export class FsBlobStore implements BlobStore {
-  readonly erasure = 'erases' as const
-
   private readonly root: string
 
   constructor(dataDir: string) {
@@ -72,6 +70,10 @@ export class FsBlobStore implements BlobStore {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw err
     }
+  }
+
+  async erasure(): Promise<'erases'> {
+    return 'erases'
   }
 
   describe(): string {

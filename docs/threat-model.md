@@ -150,9 +150,14 @@ the reference server removes blobs that the live manifest no longer names
 after a commit (`reclaim` in `src/server/signet.ts`), but it cannot force a
 store that keeps deleted bytes, or a backend that keeps history, to erase
 them. A store whose delete keeps bytes reports `erasure: "retains"`, and
-`signet rekey` prints a warning. The S3 adapter reports its delete as
-`erases`, so that claim depends on the bucket policy (for example,
-versioning off).
+`signet rekey` prints a warning. The S3 adapter reads the bucket's
+versioning state. A bucket with versioning enabled or suspended reports
+`retains`, and so does a bucket whose versioning state cannot be read. A
+bucket without versioning reports `erases`. The S3 delete then removes every
+version and delete marker of the purged path with signed REST calls. That
+needs `s3:GetBucketVersioning`, `s3:ListBucketVersions`, and
+`s3:DeleteObjectVersion`. When the policy or Object Lock blocks a version
+delete, reclaim logs `reclaim_failed` and the old version stays.
 
 Signing-key rotation replaces the signing key only. It does not derive a new
 encryption key and does not re-encrypt existing entries (SN-050 to SN-053,
@@ -169,7 +174,10 @@ passphrase can decrypt. A backend that keeps history does: an S3 bucket with
 versioning on keeps old versions until they are deleted, and backups or
 snapshots keep their copies. A store that reports `erasure: retains` keeps
 deleted blobs, and `signet rekey` prints a warning for it.
-`docs/recovery.md` explains when to start a new signet instead.
+On a versioned S3 bucket, the S3 store also deletes every old version of the
+purged blobs when the bucket policy permits it. If the policy denies the
+version deletes, the old versions stay and `erasure: "retains"` reports
+that. `docs/recovery.md` explains when to start a new signet instead.
 
 ### Rotation retires the old manifest signing key
 

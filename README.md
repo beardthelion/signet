@@ -101,6 +101,24 @@ bun run bin/signet.ts serve
 The server refuses to start when the bucket or either key is missing. Set
 `S3_ENDPOINT` when the provider is not AWS.
 
+### S3 versioning
+
+A bucket with versioning on (or suspended) keeps old object versions. A
+plain delete only adds a delete marker, so the S3 store reports
+`erasure: "retains"` for that bucket, and `signet rekey` prints its warning.
+After a write commits, the server deletes every version of each blob the new
+manifest dropped. This cleanup uses signed REST calls and needs these
+permissions on the bucket:
+
+- `s3:GetBucketVersioning` - read the bucket's versioning state. Without it,
+the store reports `retains` and its delete is a plain delete.
+- `s3:ListBucketVersions` - list the versions of a purged blob.
+- `s3:DeleteObjectVersion` - delete each old version and delete marker.
+
+When the policy denies version deletes, or Object Lock or MFA delete blocks
+them, the old versions stay and the server logs `reclaim_failed`. A bucket
+without versioning reports `erases`.
+
 ## Posture
 
 - The server is crypto-blind: it stores ciphertext, entry keys, sizes, and
@@ -112,9 +130,10 @@ The server refuses to start when the bucket or either key is missing. Set
   signed successor attestations; the namespace stays bound to the genesis DID.
   If the passphrase leaks, `signet rekey` re-encrypts all state under a new
   passphrase and rotates the signing key (SN-104). After the re-key commits,
-  the reference store purges the superseded ciphertext; a backend that keeps
-  history (for example S3 versioning) can still hold old copies. Key loss is
-  total loss.
+  the reference store purges the superseded ciphertext; a versioned S3
+  bucket also loses its old versions when the policy allows it. A backend
+  that keeps history (for example S3 versioning that blocks version deletes,
+  or backups) can still hold old copies. Key loss is total loss.
 - Self-hostable by default on your own hardware or a VPS. A hosted service is
   a later stage, not a dependency.
 - Permission grants port as named records a consuming harness re-interprets

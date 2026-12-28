@@ -204,10 +204,18 @@ Limits and aftermath:
 - The limit is backend history. A store or backend that keeps old versions
   still holds old ciphertext: an S3 bucket with versioning on keeps old
   versions until they are deleted, and backups or snapshots keep their
-  copies. A store that reports `erasure: "retains"` does not erase deleted
-  blobs; `signet rekey` prints a warning when it sees that. To remove that
-  exposure, delete old versions in the bucket or move to a fresh namespace
-  and bucket.
+  copies. The S3 store reads the bucket's versioning state and reports
+  `erasure: "retains"` when versioning is enabled or suspended, or when it
+  cannot read the state. `signet rekey` prints a warning when it sees that.
+  The server still tries to remove the old ciphertext: after the new manifest
+  commits, it deletes every version and delete marker of each blob the old
+  manifest named and the new manifest dropped. That needs these permissions
+  on the bucket: `s3:GetBucketVersioning`, `s3:ListBucketVersions`, and
+  `s3:DeleteObjectVersion`. If the policy denies version deletes, or Object
+  Lock or MFA delete blocks them, the old versions stay and the server logs
+  `reclaim_failed`. A bucket without versioning reports `erases`. To remove
+  that exposure, allow version deletes, delete old versions in the bucket, or
+  move to a fresh namespace and bucket.
 - A re-key uploads every entry in one PUT. A signet larger than the server's
   request body cap (`SIGNET_MAX_BODY_BYTES`, 48 MiB by default) is refused
   with `payload_too_large`; nothing changes on the server.

@@ -141,7 +141,7 @@ export async function getManifest(namespace: string): Promise<{
   return {
     namespace,
     base: manifestHash(hashesFrom(m)),
-    erasure: getStore().erasure,
+    erasure: await getStore().erasure(),
     entries: m.entries,
   }
 }
@@ -348,7 +348,7 @@ export async function upsert(
     return {
       namespace,
       base: manifestHash(hashesFrom(m)),
-      erasure: store.erasure,
+      erasure: await store.erasure(),
       accepted,
       // A key listed in both deletions and entries is projected as a delete
       // then re-added; reporting it as deleted too would tell a client

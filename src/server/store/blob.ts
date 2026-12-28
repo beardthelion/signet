@@ -24,7 +24,11 @@ export interface BlobStore {
   get(path: string): Promise<Uint8Array | null>
   /** Write raw bytes, overwriting any existing object. */
   put(path: string, bytes: Uint8Array): Promise<void>
-  /** Delete an object. No-op if it does not exist. */
+  /**
+   * Delete an object and every version the store keeps of it. No-op if it
+   * does not exist. A store that keeps old versions but cannot remove them
+   * may throw; reclaim logs the failure and retries on the next write.
+   */
   delete(path: string): Promise<void>
   /**
    * Every object path under `prefix`. Needed because reclaim has to find
@@ -38,9 +42,11 @@ export interface BlobStore {
   /**
    * Whether `delete` actually removes the bytes. A store that keeps history
    * retains them, and a holder choosing a backend can refuse one a secret
-   * could never be removed from. Constant per store.
+   * could never be removed from. Async because a backend may have to ask its
+   * server: an S3 bucket with versioning on keeps old versions. A store that
+   * cannot tell must report `retains`.
    */
-  readonly erasure: Erasure
+  erasure(): Promise<Erasure>
 }
 
 /** Whether a store's delete is destructive. */
