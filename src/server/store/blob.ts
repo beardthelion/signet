@@ -40,6 +40,14 @@ export interface BlobStore {
   /** A short label for logs/health (e.g. "fs:/data", "s3:signets"). */
   describe(): string
   /**
+   * Delete every old version of `path` and keep the current one. Reclaim calls
+   * this for the manifest after each commit so old versions do not keep old
+   * entry keys and hashes. A store with no version history does nothing. A
+   * store that keeps versions but cannot remove them may throw; reclaim logs
+   * the failure.
+   */
+  pruneHistory(path: string): Promise<void>
+  /**
    * Whether `delete` actually removes the bytes. A store that keeps history
    * retains them, and a holder choosing a backend can refuse one a secret
    * could never be removed from. Async because a backend may have to ask its

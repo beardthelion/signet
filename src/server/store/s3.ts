@@ -9,7 +9,9 @@
  * bucket adds a delete marker and keeps every old version, so this adapter
  * asks the bucket for its versioning state and reports `erasure: retains`.
  * It then deletes every version of a purged path with signed REST calls,
- * because Bun's S3 client has no version API. That cleanup needs
+ * because Bun's S3 client has no version API. It also prunes old versions
+ * of a rewritten manifest, keeping the current version, so old entry keys
+ * and hashes do not linger in bucket history. That cleanup needs
  * s3:GetBucketVersioning, s3:ListBucketVersions, and s3:DeleteObjectVersion.
  * A bucket with versioning off reports `erases`.
  */
@@ -124,6 +126,18 @@ export class S3BlobStore implements BlobStore {
   }
 
   /**
+   * Delete every old version of `path`, keeping the current manifest version.
+   * A bucket with versioning off or an unreadable state does nothing: a plain
+   * delete would remove the current object, and the state gives no proof of
+   * which version is current.
+   */
+  async pruneHistory(path: string): Promise<void> {
+    const state = await this.versioning()
+    if (state !== 'enabled' && state !== 'suspended') return
+    await this.deleteVersions(path, 'keep-latest')
+  }
+
+  /**
    * Whether a delete removes the bytes. Versioning enabled or suspended keeps
    * old versions, and an unreadable versioning state is treated the same way:
    * `retains` is the safe answer when the store cannot prove erasure.
@@ -180,9 +194,12 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  /** Delete every version, and every delete marker, that names `path`. */
-  private async deleteVersions(path: string): Promise<void> {
-    const ids = new Set<string>()
+  /**
+   * Delete every version and delete marker that names `path`, or with
+   * `keep-latest` delete all but the current (IsLatest, non-marker) version.
+   */
+  private async deleteVersions(path: string, mode: 'all' | 'keep-latest' = 'all'): Promise<void> {
+    const entries: { id: string; isLatest: boolean; deleteMarker: boolean }[] = []
     let keyMarker: string | undefined
     let versionMarker: string | undefined
     for (let pages = 0; ; pages++) {
@@ -199,7 +216,12 @@ export class S3BlobStore implements BlobStore {
         const body = block[2] ?? ''
         const key = xmlTag(body, 'Key')
         const id = xmlTag(body, 'VersionId')
-        if (key === path && id !== undefined) ids.add(id)
+        if (key !== path || id === undefined) continue
+        entries.push({
+          id,
+          isLatest: xmlTag(body, 'IsLatest') === 'true',
+          deleteMarker: block[1] === 'DeleteMarker',
+        })
       }
       if (xmlTag(xml, 'IsTruncated') !== 'true') break
       const nextKey = xmlTag(xml, 'NextKeyMarker')
@@ -207,6 +229,15 @@ export class S3BlobStore implements BlobStore {
       if (!nextKey && !nextVersion) break
       keyMarker = nextKey
       versionMarker = nextVersion
+    }
+    const ids = new Set(entries.map(e => e.id))
+    if (mode === 'keep-latest') {
+      if (entries.length === 0) return
+      const current = entries.find(e => !e.deleteMarker && e.isLatest)
+      // Without a marked current version, deleting could remove the live
+      // manifest. Fail so reclaim logs it and the next write tries again.
+      if (!current) throw new Error(`s3 has no current version for "${path}"`)
+      ids.delete(current.id)
     }
     let failure: unknown = null
     for (const id of ids) {

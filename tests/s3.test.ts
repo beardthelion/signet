@@ -15,7 +15,7 @@
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { upsert } from '../src/server/signet.ts'
-import { blobPath, getStore, setStore } from '../src/server/store/blob.ts'
+import { blobPath, getStore, manifestPath, setStore } from '../src/server/store/blob.ts'
 import { S3BlobStore, signS3Request } from '../src/server/store/s3.ts'
 import { identity } from './setup.ts'
 
@@ -567,6 +567,85 @@ describe('delete() on a versioned bucket', () => {
   })
 })
 
+describe('pruneHistory() on a versioned bucket', () => {
+  const MANIFEST = 'ns/x/manifest.json'
+  const rows =
+    '<ListVersionsResult><IsTruncated>false</IsTruncated>' +
+    `<Version><Key>${MANIFEST}</Key><VersionId>v3</VersionId><IsLatest>true</IsLatest></Version>` +
+    `<Version><Key>${MANIFEST}</Key><VersionId>v2</VersionId><IsLatest>false</IsLatest></Version>` +
+    `<DeleteMarker><Key>${MANIFEST}</Key><VersionId>m1</VersionId><IsLatest>false</IsLatest></DeleteMarker>` +
+    `<Version><Key>${MANIFEST}2</Key><VersionId>other</VersionId><IsLatest>true</IsLatest></Version>` +
+    '</ListVersionsResult>'
+
+  test('removes old versions and delete markers, and keeps the latest', async () => {
+    const { client, simpleDeletes } = refusingClient()
+    const { fetchImpl, calls } = fakeFetch(call => {
+      const url = new URL(call.url)
+      if (url.searchParams.has('versioning')) return new Response(VERSIONING_ENABLED)
+      if (url.searchParams.has('versions')) return new Response(rows)
+      if (call.method === 'DELETE') return new Response(null, { status: 204 })
+      throw new Error(`unexpected ${call.method} ${call.url}`)
+    })
+    const store = new S3BlobStore(settings, client, { fetch: fetchImpl })
+    await store.pruneHistory(MANIFEST)
+    expect(simpleDeletes).toEqual([])
+    const deletes = calls.filter(c => c.method === 'DELETE')
+    expect(deletes.map(c => new URL(c.url).searchParams.get('versionId')).sort()).toEqual([
+      'm1',
+      'v2',
+    ])
+    for (const d of deletes) expect(new URL(d.url).pathname).toBe(`/${MANIFEST}`)
+    const listed = calls.find(c => new URL(c.url).searchParams.has('versions'))
+    expect(new URL(listed!.url).searchParams.get('prefix')).toBe(MANIFEST)
+  })
+
+  test('does nothing when versioning is off or the state is unknown', async () => {
+    for (const probe of [VERSIONING_OFF, null]) {
+      const { client, simpleDeletes } = refusingClient()
+      const { fetchImpl, calls } = fakeFetch(() =>
+        probe === null ? new Response('denied', { status: 403 }) : new Response(probe),
+      )
+      const store = new S3BlobStore(settings, client, { fetch: fetchImpl })
+      await store.pruneHistory(MANIFEST)
+      expect(simpleDeletes).toEqual([])
+      expect(calls.some(c => c.method === 'DELETE')).toBe(false)
+      expect(calls.some(c => new URL(c.url).searchParams.has('versions'))).toBe(false)
+    }
+  })
+
+  test('fails without a plain delete when the bucket refuses to list versions', async () => {
+    const { client, simpleDeletes } = refusingClient()
+    const { fetchImpl } = fakeFetch(call => {
+      const url = new URL(call.url)
+      if (url.searchParams.has('versioning')) return new Response(VERSIONING_SUSPENDED)
+      if (url.searchParams.has('versions')) return new Response('denied', { status: 403 })
+      throw new Error(`unexpected ${call.method} ${call.url}`)
+    })
+    const store = new S3BlobStore(settings, client, { fetch: fetchImpl })
+    await expect(store.pruneHistory(MANIFEST)).rejects.toThrow('s3 list versions failed: HTTP 403')
+    expect(simpleDeletes).toEqual([])
+  })
+
+  test('refuses to guess the current version when none is marked latest', async () => {
+    const { client } = refusingClient()
+    const { fetchImpl, calls } = fakeFetch(call => {
+      const url = new URL(call.url)
+      if (url.searchParams.has('versioning')) return new Response(VERSIONING_ENABLED)
+      if (url.searchParams.has('versions')) {
+        return new Response(
+          '<ListVersionsResult><IsTruncated>false</IsTruncated>' +
+            `<Version><Key>${MANIFEST}</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest></Version>` +
+            '</ListVersionsResult>',
+        )
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`)
+    })
+    const store = new S3BlobStore(settings, client, { fetch: fetchImpl })
+    await expect(store.pruneHistory(MANIFEST)).rejects.toThrow('s3 has no current version')
+    expect(calls.some(c => c.method === 'DELETE')).toBe(false)
+  })
+})
+
 type FakeVersion = { id: string; bytes?: Uint8Array; deleteMarker?: boolean }
 
 /** A small in-memory S3 bucket that keeps every version, newest first per key. */
@@ -676,6 +755,17 @@ describe('reclaim through a versioned S3 bucket', () => {
       expect(bucket.simpleDeletes).toEqual([])
       expect(bucket.versions.get(oldBlob) ?? []).toEqual([])
       expect(bucket.versions.get(newBlob)?.length).toBe(1)
+      // Old manifest versions keep old entry keys and hashes. Reclaim keeps
+      // only the current manifest version.
+      const manifestVersions = bucket.versions.get(manifestPath(nsSlug)) ?? []
+      expect(manifestVersions.length).toBe(1)
+      const current = JSON.parse(new TextDecoder().decode(manifestVersions[0]!.bytes)) as {
+        entries: Record<string, { hash: string }>
+      }
+      expect(Object.keys(current.entries)).toEqual(['memory/a.md'])
+      expect(current.entries['memory/a.md']!.hash).toBe(
+        `sha256:${createHash('sha256').update('new-a').digest('hex')}`,
+      )
     } finally {
       setStore(real)
     }

@@ -107,12 +107,15 @@ A bucket with versioning on (or suspended) keeps old object versions. A
 plain delete only adds a delete marker, so the S3 store reports
 `erasure: "retains"` for that bucket, and `signet rekey` prints its warning.
 After a write commits, the server deletes every version of each blob the new
-manifest dropped. This cleanup uses signed REST calls and needs these
+manifest dropped. It also deletes every old version of the namespace
+manifest and keeps only the current one, so old entry keys and hashes do not
+stay in bucket history. This cleanup uses signed REST calls and needs these
 permissions on the bucket:
 
 - `s3:GetBucketVersioning` - read the bucket's versioning state. Without it,
 the store reports `retains` and its delete is a plain delete.
-- `s3:ListBucketVersions` - list the versions of a purged blob.
+- `s3:ListBucketVersions` - list the versions of a purged blob or old
+manifest.
 - `s3:DeleteObjectVersion` - delete each old version and delete marker.
 
 When the policy denies version deletes, or Object Lock or MFA delete blocks

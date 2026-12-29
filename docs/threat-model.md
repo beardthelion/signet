@@ -154,7 +154,8 @@ them. A store whose delete keeps bytes reports `erasure: "retains"`, and
 versioning state. A bucket with versioning enabled or suspended reports
 `retains`, and so does a bucket whose versioning state cannot be read. A
 bucket without versioning reports `erases`. The S3 delete then removes every
-version and delete marker of the purged path with signed REST calls. That
+version and delete marker of the purged path with signed REST calls, and
+reclaim prunes old manifest versions while keeping the current one. That
 needs `s3:GetBucketVersioning`, `s3:ListBucketVersions`, and
 `s3:DeleteObjectVersion`. When the policy or Object Lock blocks a version
 delete, reclaim logs `reclaim_failed` and the old version stays.
@@ -175,9 +176,12 @@ versioning on keeps old versions until they are deleted, and backups or
 snapshots keep their copies. A store that reports `erasure: retains` keeps
 deleted blobs, and `signet rekey` prints a warning for it.
 On a versioned S3 bucket, the S3 store also deletes every old version of the
-purged blobs when the bucket policy permits it. If the policy denies the
-version deletes, the old versions stay and `erasure: "retains"` reports
-that. `docs/recovery.md` explains when to start a new signet instead.
+purged blobs and deletes every old version of the manifest, keeping only the
+current one, when the bucket policy permits it. Old manifest versions keep
+old entry keys and ciphertext hashes, so pruning them bounds that metadata
+leak too. If the policy denies the version deletes, the old versions stay
+and `erasure: "retains"` reports that. `docs/recovery.md` explains when to
+start a new signet instead.
 
 ### Rotation retires the old manifest signing key
 

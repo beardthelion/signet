@@ -72,6 +72,8 @@ export class FsBlobStore implements BlobStore {
     }
   }
 
+  async pruneHistory(_path: string): Promise<void> {}
+
   async erasure(): Promise<'erases'> {
     return 'erases'
   }

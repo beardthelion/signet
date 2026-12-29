@@ -362,13 +362,15 @@ export async function upsert(
 /**
  * Purge ciphertext no visible manifest names.
  *
- * Two passes. The first deletes the blob paths the previous manifest named
- * that the new manifest dropped - on a re-key, every old-key blob and the
- * old signed manifest. That pass needs no listing, so a store whose list is
+ * Two blob passes plus manifest history. The first deletes the blob paths
+ * the previous manifest named that the new manifest dropped - on a re-key,
+ * every old-key blob. That pass needs no listing, so a store whose list is
  * denied or broken still loses the superseded ciphertext. The second sweeps
  * the namespace's blob directory against the live hash set for orphans no
  * manifest ever named: a write that died before publishing, or a delete
- * whose collection failed on an earlier request.
+ * whose collection failed on an earlier request. Finally the store prunes
+ * old versions of the manifest itself, keeping the newly written one, so a
+ * versioned backend does not keep old entry keys and hashes.
  *
  * Never throws. This runs after the write is durable and collects garbage
  * already invisible to every reader, so a store hiccup here must not turn a
@@ -402,7 +404,13 @@ async function reclaim(
         }
       }),
     )
-    const failure = deleteFailure ?? listFailure
+    let manifestFailure: unknown = null
+    try {
+      await store.pruneHistory(manifestPath(nsSlug))
+    } catch (err) {
+      manifestFailure = err
+    }
+    const failure = deleteFailure ?? listFailure ?? manifestFailure
     if (failure) {
       // The slug is what makes this actionable: without it an operator only
       // knows collection failed somewhere. It is already every storage path's
