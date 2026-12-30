@@ -305,6 +305,7 @@ export function makeStubTarget(faults: StubFaults = {}, name = 'stub'): CheckTar
         namespace: ns,
         base: stubManifestHash(current),
         erasure: 'erases',
+        reclaimPending: false,
         entries: Object.fromEntries(m.entries()),
       })
     }
@@ -378,6 +379,7 @@ export function makeStubTarget(faults: StubFaults = {}, name = 'stub'): CheckTar
         namespace: ns,
         base: stubManifestHash(nextHashes),
         erasure: 'erases',
+        reclaimPending: false,
         accepted,
         deleted: deleted.filter(k => !m.has(k)),
         skipped,

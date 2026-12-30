@@ -14,8 +14,14 @@
 
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { upsert } from '../src/server/signet.ts'
-import { blobPath, getStore, manifestPath, setStore } from '../src/server/store/blob.ts'
+import { getManifest, retryPendingReclaims, upsert } from '../src/server/signet.ts'
+import {
+  blobPath,
+  getStore,
+  manifestPath,
+  reclaimPath,
+  setStore,
+} from '../src/server/store/blob.ts'
 import { S3BlobStore, signS3Request } from '../src/server/store/s3.ts'
 import { identity } from './setup.ts'
 
@@ -766,6 +772,58 @@ describe('reclaim through a versioned S3 bucket', () => {
       expect(current.entries['memory/a.md']!.hash).toBe(
         `sha256:${createHash('sha256').update('new-a').digest('hex')}`,
       )
+    } finally {
+      setStore(real)
+    }
+  })
+
+  test('a denied version delete is marked and retried without another write', async () => {
+    const bucket = versionedBucket()
+    let denyDeletes = false
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (denyDeletes && (init?.method ?? 'GET') === 'DELETE') {
+        return new Response('denied', { status: 403 })
+      }
+      return bucket.fetchImpl(url, init)
+    }
+    const real = getStore()
+    const store = new S3BlobStore(settings, bucket.client, { fetch: fetchImpl })
+    setStore(store)
+    try {
+      const id = identity('s3-versioned-retry')
+      const nsSlug = createHash('sha256').update(id.namespace).digest('hex')
+      const oldBlob = blobPath(
+        nsSlug,
+        `sha256:${createHash('sha256').update('old-a').digest('hex')}`,
+      )
+      const b64 = (s: string) => Buffer.from(s).toString('base64')
+      await upsert(
+        id.namespace,
+        { entries: { 'memory/a.md': b64('old-a') } },
+        '2026-01-01T00:00:00.000Z',
+      )
+      denyDeletes = true
+      const failed = await upsert(
+        id.namespace,
+        { entries: { 'memory/a.md': b64('new-a') } },
+        '2026-01-01T00:00:01.000Z',
+      )
+      expect(failed.erasure).toBe('retains')
+      expect(failed.reclaimPending).toBe(true)
+      expect(bucket.versions.get(oldBlob)?.length).toBe(1)
+      expect(bucket.versions.get(reclaimPath(nsSlug))?.length).toBe(1)
+      expect((await getManifest(id.namespace))?.reclaimPending).toBe(true)
+
+      // The policy now allows deletes. A fresh store instance has no in-memory
+      // pending state, as after a restart; the retry finds the marker in the
+      // bucket and purges the old versions.
+      denyDeletes = false
+      setStore(new S3BlobStore(settings, bucket.client, { fetch: fetchImpl }))
+      await retryPendingReclaims()
+      expect(bucket.versions.get(oldBlob) ?? []).toEqual([])
+      expect(bucket.versions.get(manifestPath(nsSlug))?.length).toBe(1)
+      expect(bucket.versions.get(reclaimPath(nsSlug)) ?? []).toEqual([])
+      expect((await getManifest(id.namespace))?.reclaimPending).toBe(false)
     } finally {
       setStore(real)
     }

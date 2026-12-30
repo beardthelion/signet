@@ -24,6 +24,7 @@
  *   SIGNET_CUSTODY          auto (default: OS keychain, else file) | file
  *   SIGNET_PASSPHRASE       encryption passphrase (falls back to custody)
  *   SIGNET_SCAN             block (default) | warn | off - pre-encryption scan
+ *   SIGNET_RECLAIM_RETRY_MS server purge-retry interval, default 60000 (0 disables)
  *   SIGNET_EXPORT_PASSPHRASE  export-bundle passphrase (else prompted)
  *
  * Trust boundary: secrets (passphrase, Ed25519 key) only ever live in the OS
@@ -231,6 +232,11 @@ async function cmdPush(dir: string): Promise<void> {
   console.log(
     `pushed ${r.namespace}: ${r.uploaded.length} uploaded, ${r.unchanged.length} unchanged -> manifest seq ${r.seq}`,
   )
+  if (r.reclaimPending) {
+    console.error(
+      'warning: old ciphertext is still in the store; the server recorded the failure and will retry the purge',
+    )
+  }
 }
 
 async function cmdPull(dir: string): Promise<void> {
@@ -364,6 +370,11 @@ async function cmdRekey(): Promise<void> {
   if (r.erasure === 'retains') {
     console.error(
       'warning: this store keeps deleted blobs; the old ciphertext may still be in the store',
+    )
+  }
+  if (r.reclaimPending) {
+    console.error(
+      'warning: old ciphertext is still in the store; the server recorded the failure and will retry the purge',
     )
   }
   console.log(`new passphrase (shown once - back it up now):\n\n  ${r.passphrase}\n`)

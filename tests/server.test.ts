@@ -12,8 +12,14 @@ import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { handleRequest } from '../src/server/handler.ts'
 import { namespaceSlug } from '../src/server/namespace.ts'
-import { manifestHash } from '../src/server/signet.ts'
-import { type BlobStore, blobPath, getStore, setStore } from '../src/server/store/blob.ts'
+import { getManifest, manifestHash, retryPendingReclaims } from '../src/server/signet.ts'
+import {
+  type BlobStore,
+  blobPath,
+  getStore,
+  reclaimPath,
+  setStore,
+} from '../src/server/store/blob.ts'
 import { authed, identity, mustToken, nsPath } from './setup.ts'
 
 const b64 = (s: string) => Buffer.from(s).toString('base64')
@@ -28,6 +34,7 @@ async function putOk(token: string, ns: string, body: PutBody) {
   const res = await put(token, ns, body)
   const json = (await res.json()) as {
     base: string
+    reclaimPending: boolean
     accepted: string[]
     deleted: string[]
     skipped: { key: string; reason: string }[]
@@ -325,6 +332,170 @@ describe('superseded ciphertext is purged (SN-104)', () => {
       }
       // The purge came from the previous manifest's blob paths, not a list.
       expect(deleted.sort()).toEqual(oldPaths)
+    } finally {
+      setStore(real)
+    }
+  })
+})
+
+describe('durable reclaim retry', () => {
+  type Flags = { delete: boolean; list: boolean; prune: boolean; markerRead?: boolean }
+
+  /** Forward to the real store, with switches that make one purge step fail. */
+  function faultingStore(real: BlobStore, flags: Flags): BlobStore {
+    return {
+      erasure: () => real.erasure(),
+      describe: () => real.describe(),
+      get: async path => {
+        if (flags.markerRead && path.endsWith('/reclaim.json')) throw new Error('read denied')
+        return real.get(path)
+      },
+      put: (path, bytes) => real.put(path, bytes),
+      pruneHistory: async path => {
+        if (flags.prune) throw new Error('prune denied')
+        await real.pruneHistory(path)
+      },
+      list: async prefix => {
+        if (flags.list) throw new Error('list denied')
+        return real.list(prefix)
+      },
+      delete: async path => {
+        if (flags.delete) throw new Error('delete denied')
+        await real.delete(path)
+      },
+    }
+  }
+
+  const viewOf = async (token: string, ns: string) =>
+    (await (await authed(token, 'GET', nsPath(ns))).json()) as { reclaimPending?: boolean }
+
+  const hashesOf = async (token: string, ns: string) =>
+    (await (await authed(token, 'GET', `${nsPath(ns)}?view=hashes`)).json()) as Record<
+      string,
+      string
+    >
+
+  test('a failed blob delete is marked and retried without another write', async () => {
+    const id = identity('srv-reclaim-retry')
+    const token = await mustToken(id)
+    const real = getStore()
+    const slug = namespaceSlug(id.namespace)
+    await putOk(token, id.namespace, { entries: { 'memory/a.md': b64('old-a') } })
+    const hashes = await hashesOf(token, id.namespace)
+    const oldPath = blobPath(slug, hashes['memory/a.md']!)
+    const flags: Flags = { delete: true, list: false, prune: false }
+    setStore(faultingStore(real, flags))
+    try {
+      const second = await putOk(token, id.namespace, {
+        base: manifestHash(hashes),
+        entries: { 'memory/a.md': b64('new-a') },
+      })
+      expect(second.reclaimPending).toBe(true)
+      // Old ciphertext stays, the marker names its path, and the holder sees it.
+      expect(await real.get(oldPath)).not.toBeNull()
+      const marker = await real.get(reclaimPath(slug))
+      expect(marker).not.toBeNull()
+      expect(JSON.parse(new TextDecoder().decode(marker!))).toEqual({ paths: [oldPath] })
+      expect((await viewOf(token, id.namespace)).reclaimPending).toBe(true)
+
+      // No further write, and fresh in-memory state as after a restart: the
+      // retry worker finds the marker through the store and finishes the purge.
+      flags.delete = false
+      setStore(faultingStore(real, flags))
+      await retryPendingReclaims()
+      expect(await real.get(oldPath)).toBeNull()
+      expect(await real.get(reclaimPath(slug))).toBeNull()
+      expect((await viewOf(token, id.namespace)).reclaimPending).toBe(false)
+    } finally {
+      setStore(real)
+    }
+  })
+
+  test('a failed manifest prune keeps the marker until a retry succeeds', async () => {
+    const id = identity('srv-reclaim-prune')
+    const token = await mustToken(id)
+    const real = getStore()
+    const slug = namespaceSlug(id.namespace)
+    await putOk(token, id.namespace, { entries: { 'memory/a.md': b64('old-a') } })
+    const hashes = await hashesOf(token, id.namespace)
+    const flags: Flags = { delete: false, list: false, prune: true }
+    setStore(faultingStore(real, flags))
+    try {
+      const second = await putOk(token, id.namespace, {
+        base: manifestHash(hashes),
+        entries: { 'memory/a.md': b64('new-a') },
+      })
+      expect(second.reclaimPending).toBe(true)
+      expect(await real.get(reclaimPath(slug))).not.toBeNull()
+
+      await retryPendingReclaims()
+      // Still failing: the marker and the holder-visible flag stay.
+      expect(await real.get(reclaimPath(slug))).not.toBeNull()
+      expect((await getManifest(id.namespace))?.reclaimPending).toBe(true)
+
+      flags.prune = false
+      await retryPendingReclaims()
+      expect(await real.get(reclaimPath(slug))).toBeNull()
+      expect((await getManifest(id.namespace))?.reclaimPending).toBe(false)
+    } finally {
+      setStore(real)
+    }
+  })
+
+  test('a failed orphan sweep is marked and retried', async () => {
+    const id = identity('srv-reclaim-list')
+    const token = await mustToken(id)
+    const real = getStore()
+    const slug = namespaceSlug(id.namespace)
+    const orphan = blobPath(slug, `sha256:${'a'.repeat(64)}`)
+    await real.put(orphan, new TextEncoder().encode('orphan'))
+    const flags: Flags = { delete: false, list: true, prune: false }
+    setStore(faultingStore(real, flags))
+    try {
+      const r = await putOk(token, id.namespace, { entries: { 'memory/a.md': b64('a') } })
+      expect(r.reclaimPending).toBe(true)
+      expect(await real.get(orphan)).not.toBeNull()
+
+      flags.list = false
+      await retryPendingReclaims()
+      expect(await real.get(orphan)).toBeNull()
+      expect((await getManifest(id.namespace))?.reclaimPending).toBe(false)
+    } finally {
+      setStore(real)
+    }
+  })
+
+  test('a marker read error keeps the recorded paths', async () => {
+    const id = identity('srv-reclaim-marker-read')
+    const token = await mustToken(id)
+    const real = getStore()
+    const slug = namespaceSlug(id.namespace)
+    await putOk(token, id.namespace, { entries: { 'memory/a.md': b64('old-a') } })
+    const hashes = await hashesOf(token, id.namespace)
+    const oldPath = blobPath(slug, hashes['memory/a.md']!)
+    const flags: Flags = { delete: true, list: false, prune: false }
+    setStore(faultingStore(real, flags))
+    try {
+      await putOk(token, id.namespace, {
+        base: manifestHash(hashes),
+        entries: { 'memory/a.md': b64('new-a') },
+      })
+      const before = await real.get(reclaimPath(slug))
+      expect(before).not.toBeNull()
+
+      // The marker cannot be read and deletes still fail. A retry must not
+      // replace the marker with an empty path list it could not read.
+      flags.markerRead = true
+      setStore(faultingStore(real, flags))
+      await retryPendingReclaims()
+      expect(await real.get(reclaimPath(slug))).toEqual(before)
+
+      flags.markerRead = false
+      flags.delete = false
+      setStore(faultingStore(real, flags))
+      await retryPendingReclaims()
+      expect(await real.get(oldPath)).toBeNull()
+      expect(await real.get(reclaimPath(slug))).toBeNull()
     } finally {
       setStore(real)
     }

@@ -200,7 +200,13 @@ Limits and aftermath:
   depend on a list of the blob directory: the server deletes the blob paths
   the previous manifest named. When the store can list, the server also
   sweeps unreferenced blobs. If a delete, list, or manifest prune fails, the
-  server logs `reclaim_failed` and the next write tries again.
+  server logs `reclaim_failed` and writes a pending-reclaim marker
+  (`ns/<slug>/reclaim.json`) with the paths still to delete. A retry worker
+  retries the purge at server startup and on a timer, and a later write that
+  changes entries also retries it. The manifest view and the PUT response carry
+  `reclaimPending: true` while the purge is pending, and `signet push` and
+  `signet rekey` print a warning then. The marker is removed when the purge
+  succeeds.
 - The limit is backend history. A store or backend that keeps old versions
   still holds old ciphertext: an S3 bucket with versioning on keeps old
   versions until they are deleted, and backups or snapshots keep their
@@ -215,9 +221,13 @@ Limits and aftermath:
   these permissions on the bucket: `s3:GetBucketVersioning`,
   `s3:ListBucketVersions`, and `s3:DeleteObjectVersion`. If the policy denies
   version deletes, or Object Lock or MFA delete blocks them, the old versions
-  stay and the server logs `reclaim_failed`. A bucket without versioning
-  reports `erases`. To remove that exposure, allow version deletes, delete old
-  versions in the bucket, or move to a fresh namespace and bucket.
+  stay. The server logs `reclaim_failed`, records a pending-reclaim marker,
+  and retries the purge at startup and every `SIGNET_RECLAIM_RETRY_MS`
+  (default 60000). `reclaimPending: true` in the manifest view and in the PUT
+  response tells the holder that old ciphertext is still waiting for purge.
+  A bucket without versioning reports `erases`. To remove that exposure,
+  allow version deletes, delete old versions in the bucket, or move to a
+  fresh namespace and bucket.
 - A re-key uploads every entry in one PUT. A signet larger than the server's
   request body cap (`SIGNET_MAX_BODY_BYTES`, 48 MiB by default) is refused
   with `payload_too_large`; nothing changes on the server.

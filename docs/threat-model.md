@@ -158,7 +158,10 @@ version and delete marker of the purged path with signed REST calls, and
 reclaim prunes old manifest versions while keeping the current one. That
 needs `s3:GetBucketVersioning`, `s3:ListBucketVersions`, and
 `s3:DeleteObjectVersion`. When the policy or Object Lock blocks a version
-delete, reclaim logs `reclaim_failed` and the old version stays.
+delete, reclaim logs `reclaim_failed`, writes a pending-reclaim marker with
+the storage paths still due, and retries at server startup and on a timer. The
+manifest view and the PUT response carry `reclaimPending: true` until the
+purge succeeds, so the holder can see that old ciphertext is still pending.
 
 Signing-key rotation replaces the signing key only. It does not derive a new
 encryption key and does not re-encrypt existing entries (SN-050 to SN-053,
@@ -179,8 +182,9 @@ On a versioned S3 bucket, the S3 store also deletes every old version of the
 purged blobs and deletes every old version of the manifest, keeping only the
 current one, when the bucket policy permits it. Old manifest versions keep
 old entry keys and ciphertext hashes, so pruning them bounds that metadata
-leak too. If the policy denies the version deletes, the old versions stay
-and `erasure: "retains"` reports that. `docs/recovery.md` explains when to
+leak too. If the policy denies the version deletes, the old versions stay,
+`erasure: "retains"` reports the store's behavior, and `reclaimPending: true`
+reports that a purge is still pending. `docs/recovery.md` explains when to
 start a new signet instead.
 
 ### Rotation retires the old manifest signing key

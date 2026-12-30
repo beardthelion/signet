@@ -21,6 +21,7 @@ import { DEFAULT_PORT } from '../types/defaults.ts'
 import { envInt } from './env.ts'
 import { handleRequest } from './handler.ts'
 import { caps } from './quota.ts'
+import { retryPendingReclaims } from './signet.ts'
 import { getStore } from './store/blob.ts'
 
 function isLoopback(host: string): boolean {
@@ -65,6 +66,18 @@ const server = Bun.serve({
       : undefined,
   fetch: handleRequest,
 })
+
+// Failed reclaims leave a marker in the store. Retry at startup and on a
+// timer so old ciphertext is purged even when no later write happens.
+const reclaimRetryMs = envInt('SIGNET_RECLAIM_RETRY_MS', 60_000)
+if (reclaimRetryMs > 0) {
+  const sweep = () => {
+    void retryPendingReclaims()
+  }
+  sweep()
+  const timer = setInterval(sweep, reclaimRetryMs)
+  timer.unref?.()
+}
 
 console.log(
   `[signet] listening on ${host}:${server.port} • store=${getStore().describe()} • mode=${mode}`,

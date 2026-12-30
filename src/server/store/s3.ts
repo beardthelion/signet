@@ -118,7 +118,7 @@ export class S3BlobStore implements BlobStore {
     if (state === 'enabled' || state === 'suspended') {
       // A plain delete would only add a delete marker and keep the bytes.
       // Remove every version instead. If the policy refuses this, the error
-      // reaches reclaim, which logs it and tries again on the next write.
+      // reaches reclaim, which records a marker and retries it later.
       await this.deleteVersions(path)
       return
     }
@@ -235,7 +235,7 @@ export class S3BlobStore implements BlobStore {
       if (entries.length === 0) return
       const current = entries.find(e => !e.deleteMarker && e.isLatest)
       // Without a marked current version, deleting could remove the live
-      // manifest. Fail so reclaim logs it and the next write tries again.
+      // manifest. Fail so reclaim records it and retries later.
       if (!current) throw new Error(`s3 has no current version for "${path}"`)
       ids.delete(current.id)
     }

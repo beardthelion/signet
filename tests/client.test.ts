@@ -144,6 +144,8 @@ function makeStub() {
   let rateLimitAll = false
   /** Whether the stub store erases replaced blobs (like fs/s3 reference stores). */
   let erasure: 'erases' | 'retains' = 'erases'
+  /** Whether the stub reports a still-pending purge on PUT. */
+  let reclaimPending = false
   /** Every request seen, as `METHOD path`. */
   const requestLog: string[] = []
 
@@ -300,6 +302,7 @@ function makeStub() {
         namespace: ns,
         base: stubManifestHash(nextHashes),
         erasure,
+        reclaimPending,
         accepted,
         deleted,
         skipped,
@@ -319,6 +322,10 @@ function makeStub() {
     /** Make the stub store report `erasure` on PUT (and keep blobs when retaining). */
     setErasure: (value: 'erases' | 'retains') => {
       erasure = value
+    },
+    /** Make the stub report a pending reclaim on PUT. */
+    setReclaimPending: (value: boolean) => {
+      reclaimPending = value
     },
     /** The rotation chain the server currently holds for a genesis DID. */
     getChain: (genesis: string) => chains.get(genesis),
@@ -1101,8 +1108,21 @@ describe('re-key (SN-104)', () => {
     const oldBlobKeys = [...stub.blobs.keys()].filter(k => k.startsWith(`${ns}|`))
     const r = await client.rekey(NEW_PASS)
     expect(r.erasure).toBe('retains')
+    expect(r.reclaimPending).toBe(false)
     // A retaining store cannot purge: the old ciphertext is still there.
     for (const key of oldBlobKeys) expect(stub.blobs.has(key)).toBe(true)
+  })
+
+  test('reports a pending reclaim to the holder on push and re-key', async () => {
+    const stub = makeStub()
+    const client = clientFor(stub, generateIdentity())
+    await client.init()
+    await client.push({ 'memory/a.md': 'alpha\n' })
+    stub.setReclaimPending(true)
+    const pushed = await client.push({ 'memory/a.md': 'beta\n' })
+    expect(pushed.reclaimPending).toBe(true)
+    const r = await client.rekey(NEW_PASS)
+    expect(r.reclaimPending).toBe(true)
   })
 
   test('refuses a matching or empty passphrase and a missing signet', async () => {

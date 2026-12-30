@@ -557,7 +557,8 @@ const checkLeakBoundary: CheckFn = async ctx => {
   await s.client.push({ 'memory/canary.md': `note body ${marker}\n` })
   const secondToken = await ctx.tokenFor(s.identity)
 
-  const allowedPath = /^ns\/[0-9a-f]{64}\/(manifest\.json|attestations\.json|blobs\/[0-9a-f]{64})$/
+  const allowedPath =
+    /^ns\/[0-9a-f]{64}\/(manifest\.json|attestations\.json|reclaim\.json|blobs\/[0-9a-f]{64})$/
   const forbidden = [
     marker,
     CHECK_PASSPHRASE,
@@ -619,7 +620,7 @@ const checkLeakBoundary: CheckFn = async ctx => {
   const view = await ctx.wire('GET', nsPath(s.namespace), { token: s.token })
   const manifest = (await view.json()) as Record<string, unknown>
   for (const k of Object.keys(manifest)) {
-    if (!['namespace', 'base', 'erasure', 'entries'].includes(k)) {
+    if (!['namespace', 'base', 'erasure', 'reclaimPending', 'entries'].includes(k)) {
       problems.push(`manifest view carries unexpected field "${k}"`)
     }
   }

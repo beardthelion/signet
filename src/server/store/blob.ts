@@ -27,7 +27,7 @@ export interface BlobStore {
   /**
    * Delete an object and every version the store keeps of it. No-op if it
    * does not exist. A store that keeps old versions but cannot remove them
-   * may throw; reclaim logs the failure and retries on the next write.
+   * may throw; reclaim records the failure and retries it later.
    */
   delete(path: string): Promise<void>
   /**
@@ -43,8 +43,8 @@ export interface BlobStore {
    * Delete every old version of `path` and keep the current one. Reclaim calls
    * this for the manifest after each commit so old versions do not keep old
    * entry keys and hashes. A store with no version history does nothing. A
-   * store that keeps versions but cannot remove them may throw; reclaim logs
-   * the failure.
+   * store that keeps versions but cannot remove them may throw; reclaim
+   * records the failure and retries it later.
    */
   pruneHistory(path: string): Promise<void>
   /**
@@ -68,6 +68,15 @@ export function manifestPath(nsSlug: string): string {
 /** Build the storage path for a namespace's persisted rotation chain. */
 export function attestationsPath(nsSlug: string): string {
   return `ns/${nsSlug}/attestations.json`
+}
+
+/**
+ * Build the storage path for a namespace's pending-reclaim marker. The marker
+ * holds only storage paths whose purge failed, so a retry can finish after a
+ * restart without another write.
+ */
+export function reclaimPath(nsSlug: string): string {
+  return `ns/${nsSlug}/reclaim.json`
 }
 
 /**

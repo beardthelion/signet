@@ -161,9 +161,9 @@ total loss by design; there is no recovery path in this version.
   nonces without a spec revision.
 - **SN-034.** A conformant store sees **only**: entry keys, per-entry
   ciphertext, per-entry size/hash/timestamp, the integrity manifest, rotation
-  attestations, and namespace ids. It MUST NOT see plaintext, passphrases, or
-  derived keys. This is the documented metadata leak boundary; nothing beyond
-  it is permitted to leak.
+  attestations, namespace ids, and storage paths of pending purge work. It
+  MUST NOT see plaintext, passphrases, or derived keys. This is the documented
+  metadata leak boundary; nothing beyond it is permitted to leak.
 - **SN-035.** Alternate AEAD for constrained platforms (e.g. Zig `std.crypto`):
   XChaCha20-Poly1305 with a 24-byte deterministic nonce under the same
   HMAC-derived scheme is a spec-sanctioned second cipher, signaled by version
@@ -251,9 +251,12 @@ total loss by design; there is no recovery path in this version.
   manifests and attestations, so a server-chosen nonce must never reproduce
   a signed document of another kind. `attestations`, when present, is the
   rotation chain the DID terminates (SN-051/052).
-- `GET /signet/<ns>`: returns the manifest view. `?view=hashes` returns
-  `{entryKey: sha256-hash}` for delta sync; `?view=integrity` returns the
-  signed integrity manifest. Any other `view` value is a 400.
+- `GET /signet/<ns>`: returns the manifest view
+  `{namespace, base, erasure, reclaimPending, entries}`. `reclaimPending` is
+  true while the store has not finished purging superseded ciphertext (see
+  SN-080). `?view=hashes` returns `{entryKey: sha256-hash}` for delta sync;
+  `?view=integrity` returns the signed integrity manifest. Any other `view`
+  value is a 400.
 - `GET /signet/<ns>/<entryKey>`: returns one entry as
   `{namespace, key, entry, hash}`: `entry` is the base64 ciphertext blob and
   `hash` is REQUIRED, the `sha256:` digest of the decoded ciphertext.
@@ -262,9 +265,11 @@ total loss by design; there is no recovery path in this version.
   keys to remove. `base` is the manifest hash (SN-041) the writer built
   from, or `null` for a first write; a stale base returns **409** and
   nothing commits. The response is
-  `{namespace, base, erasure, accepted, deleted, skipped}` where `skipped`
-  lists `{key, reason}` for entries the store refused (reasons include
-  `invalid_key`, `invalid_base64`, `entry_too_large`).
+  `{namespace, base, erasure, reclaimPending, accepted, deleted, skipped}`
+  where `skipped` lists `{key, reason}` for entries the store refused
+  (reasons include `invalid_key`, `invalid_base64`, `entry_too_large`) and
+  `reclaimPending` reports that a purge of superseded ciphertext is still
+  due.
 
 ### 7.1a Errors
 
@@ -295,7 +300,9 @@ under `/signet/` whose percent-encoding cannot be decoded is a **400**
 ### 7.3 Storage and caps
 
 - **SN-080.** Storage is manifest-plus-blobs: one manifest plus one ciphertext
-  blob per entry. Delta sync via `?view=hashes`.
+  blob per entry. Delta sync via `?view=hashes`. A store MAY keep a
+  per-namespace `reclaim.json` marker that lists only storage paths whose
+  purge failed; a retry removes it when the purge succeeds.
 - **SN-081.** Caps are checked all-or-nothing before any write: per-entry size,
   per-section size floors and ceilings, per-namespace total. An oversized
   entry returns a `skipped` response, never a silent drop. A stale `base`

@@ -26,6 +26,7 @@ import {
   type Erasure,
   getStore,
   manifestPath,
+  reclaimPath,
 } from './store/blob.ts'
 
 /** Thrown when a namespace's manifest cannot be parsed. Surfaces as HTTP 503. */
@@ -74,6 +75,8 @@ export type UpsertResponse = {
   base: string
   /** Whether this deployment's store actually erases on delete. */
   erasure: Erasure
+  /** True while superseded ciphertext is still waiting for a retry purge. */
+  reclaimPending: boolean
   accepted: string[]
   deleted: string[]
   skipped: { key: string; reason: string }[]
@@ -134,14 +137,18 @@ export async function getManifest(namespace: string): Promise<{
   namespace: string
   base: string
   erasure: Erasure
+  reclaimPending: boolean
   entries: Record<string, ManifestEntry>
 } | null> {
-  const m = await readManifest(namespaceSlug(namespace))
+  const nsSlug = namespaceSlug(namespace)
+  const m = await readManifest(nsSlug)
   if (m === null) return null
+  const store = getStore()
   return {
     namespace,
     base: manifestHash(hashesFrom(m)),
-    erasure: await getStore().erasure(),
+    erasure: await store.erasure(),
+    reclaimPending: await reclaimPending(nsSlug, store),
     entries: m.entries,
   }
 }
@@ -329,6 +336,7 @@ export async function upsert(
     }
 
     const mutated = touched.size > 0
+    let pending: boolean
     if (mutated) {
       // All-or-nothing: every cap is enforced against the projected manifest
       // before a single byte is written (SN-081).
@@ -342,13 +350,16 @@ export async function upsert(
       await Promise.all(blobWrites.map(w => store.put(w.path, w.bytes)))
       await writeManifest(nsSlug, m)
 
-      await reclaim(nsSlug, m, previousBlobs, store)
+      pending = await reclaim(nsSlug, m, previousBlobs, store)
+    } else {
+      pending = await reclaimPending(nsSlug, store)
     }
 
     return {
       namespace,
       base: manifestHash(hashesFrom(m)),
       erasure: await store.erasure(),
+      reclaimPending: pending,
       accepted,
       // A key listed in both deletions and entries is projected as a delete
       // then re-added; reporting it as deleted too would tell a client
@@ -359,35 +370,107 @@ export async function upsert(
   })
 }
 
+/** Reclaim state per store instance, so a swapped test store starts clean. */
+const pendingReclaims = new WeakMap<BlobStore, Set<string>>()
+
+function pendingFor(store: BlobStore): Set<string> {
+  let set = pendingReclaims.get(store)
+  if (!set) {
+    set = new Set()
+    pendingReclaims.set(store, set)
+  }
+  return set
+}
+
+function reasonName(err: unknown): string {
+  return (err as Error)?.constructor?.name ?? 'unknown'
+}
+
+function encodeMarker(paths: string[]): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({ paths }))
+}
+
+/** True when `path` is a ciphertext blob path inside `nsSlug`'s blob dir. */
+function isBlobPathFor(nsSlug: string, path: string): boolean {
+  const prefix = blobPrefix(nsSlug)
+  return path.startsWith(prefix) && /^[0-9a-f]{64}$/.test(path.slice(prefix.length))
+}
+
+/**
+ * Read a namespace's pending-reclaim marker. Never throws. A store read error
+ * reports `exists: true`, no paths, and the error itself, so a retry sweeps
+ * the namespace again instead of treating it as clean and never rewrites the
+ * marker with a shorter path list it could not read. Paths outside this
+ * namespace's blob dir are ignored, so a damaged marker can never point a
+ * delete elsewhere.
+ */
+async function readReclaimMarker(
+  nsSlug: string,
+  store: BlobStore,
+): Promise<{ exists: boolean; paths: string[]; error: unknown }> {
+  let raw: Uint8Array | null
+  try {
+    raw = await store.get(reclaimPath(nsSlug))
+  } catch (err) {
+    return { exists: true, paths: [], error: err }
+  }
+  if (!raw) return { exists: false, paths: [], error: null }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(raw)) as { paths?: unknown }
+    const paths = Array.isArray(parsed?.paths)
+      ? parsed.paths.filter((p): p is string => typeof p === 'string' && isBlobPathFor(nsSlug, p))
+      : []
+    return { exists: true, paths, error: null }
+  } catch {
+    return { exists: true, paths: [], error: null }
+  }
+}
+
+/** Whether the holder should be told that reclaim is still pending. */
+async function reclaimPending(nsSlug: string, store: BlobStore): Promise<boolean> {
+  if (pendingFor(store).has(nsSlug)) return true
+  try {
+    return (await store.get(reclaimPath(nsSlug))) !== null
+  } catch {
+    return true
+  }
+}
+
 /**
  * Purge ciphertext no visible manifest names.
  *
  * Two blob passes plus manifest history. The first deletes the blob paths
  * the previous manifest named that the new manifest dropped - on a re-key,
- * every old-key blob. That pass needs no listing, so a store whose list is
- * denied or broken still loses the superseded ciphertext. The second sweeps
- * the namespace's blob directory against the live hash set for orphans no
- * manifest ever named: a write that died before publishing, or a delete
- * whose collection failed on an earlier request. Finally the store prunes
- * old versions of the manifest itself, keeping the newly written one, so a
- * versioned backend does not keep old entry keys and hashes.
+ * every old-key blob - plus any paths an earlier failed reclaim recorded in
+ * the pending-reclaim marker. That pass needs no listing, so a store whose
+ * list is denied or broken still loses the superseded ciphertext. The second
+ * sweeps the namespace's blob directory against the live hash set for
+ * orphans no manifest ever named: a write that died before publishing, or a
+ * delete whose collection failed on an earlier request. Finally the store
+ * prunes old versions of the manifest itself, keeping the newly written one,
+ * so a versioned backend does not keep old entry keys and hashes.
  *
  * Never throws. This runs after the write is durable and collects garbage
  * already invisible to every reader, so a store hiccup here must not turn a
- * landed write into a failure. One failed delete does not stop the rest.
- * Single-instance only, like the lock it runs under.
+ * landed write into a failure. One failed delete does not stop the rest. On
+ * failure it writes `ns/<slug>/reclaim.json` with the paths still to delete
+ * and returns true, so the holder sees `reclaimPending` and a retry worker
+ * can finish the purge without another write. Returns false when no purge
+ * work remains. Single-instance only, like the lock it runs under.
  */
 async function reclaim(
   nsSlug: string,
   m: Manifest,
   previous: ReadonlySet<string>,
   store: BlobStore,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const live = new Set<string>()
     for (const meta of Object.values(m.entries)) live.add(blobPath(nsSlug, meta.hash))
+    const marker = await readReclaimMarker(nsSlug, store)
     const doomed = new Set<string>()
     for (const p of previous) if (!live.has(p)) doomed.add(p)
+    for (const p of marker.paths) if (!live.has(p)) doomed.add(p)
     let listFailure: unknown = null
     try {
       for (const p of await store.list(blobPrefix(nsSlug))) if (!live.has(p)) doomed.add(p)
@@ -395,12 +478,14 @@ async function reclaim(
       listFailure = err
     }
     let deleteFailure: unknown = null
+    const failedPaths: string[] = []
     await Promise.all(
       [...doomed].map(async p => {
         try {
           await store.delete(p)
         } catch (err) {
           deleteFailure ??= err
+          failedPaths.push(p)
         }
       }),
     )
@@ -410,24 +495,130 @@ async function reclaim(
     } catch (err) {
       manifestFailure = err
     }
-    const failure = deleteFailure ?? listFailure ?? manifestFailure
-    if (failure) {
-      // The slug is what makes this actionable: without it an operator only
-      // knows collection failed somewhere. It is already every storage path's
-      // own directory name, so it discloses nothing a reader of the store lacks.
-      logEvent({
-        event: 'reclaim_failed',
-        nsSlug,
-        reason: (failure as Error)?.constructor?.name ?? 'unknown',
-      })
+    const failure = deleteFailure ?? listFailure ?? manifestFailure ?? marker.error
+    if (!failure) {
+      let markerFailure: unknown = null
+      if (marker.exists) {
+        try {
+          await store.delete(reclaimPath(nsSlug))
+        } catch (err) {
+          markerFailure = err
+        }
+      }
+      if (!markerFailure) {
+        pendingFor(store).delete(nsSlug)
+        return false
+      }
+      pendingFor(store).add(nsSlug)
+      logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(markerFailure) })
+      return true
     }
+    // Remember the paths that still need deletion so the retry worker can
+    // finish the purge later, including after a server restart. An empty
+    // list is still a marker: a list or manifest-history failure has no path
+    // to record, and the retry must run again. When the old marker could not
+    // be read, leave it intact: overwriting it could drop paths it records.
+    pendingFor(store).add(nsSlug)
+    if (!marker.error) {
+      try {
+        await store.put(reclaimPath(nsSlug), encodeMarker(failedPaths.sort()))
+      } catch (err) {
+        logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(err) })
+      }
+    }
+    // The slug is what makes this actionable: without it an operator only
+    // knows collection failed somewhere. It is already every storage path's
+    // own directory name, so it discloses nothing a reader of the store lacks.
+    logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(failure) })
+    return true
   } catch (err) {
-    logEvent({
-      event: 'reclaim_failed',
-      nsSlug,
-      reason: (err as Error)?.constructor?.name ?? 'unknown',
-    })
+    pendingFor(store).add(nsSlug)
+    logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(err) })
+    return true
   }
+}
+
+/** Retry one namespace's failed reclaim under its write lock. */
+async function retryReclaim(nsSlug: string, store: BlobStore): Promise<void> {
+  await withLock(`ns:${nsSlug}`, async () => {
+    const marker = await readReclaimMarker(nsSlug, store)
+    if (!marker.exists && !pendingFor(store).has(nsSlug)) return
+    let m: Manifest | null
+    try {
+      m = await readManifest(nsSlug)
+    } catch (err) {
+      pendingFor(store).add(nsSlug)
+      logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(err) })
+      return
+    }
+    if (m === null) {
+      // Never purge without a live manifest: without one there is no proof
+      // which blobs are in use.
+      pendingFor(store).add(nsSlug)
+      logEvent({ event: 'reclaim_failed', nsSlug, reason: 'NoManifest' })
+      return
+    }
+    await reclaim(nsSlug, m, new Set(), store)
+  })
+}
+
+/** Slugs that hold a reclaim marker, found through the store's list. */
+async function findPendingReclaims(store: BlobStore): Promise<string[]> {
+  const slugs = new Set<string>()
+  const seen = new Set<string>()
+  for (const p of await store.list('ns/')) {
+    const direct = /^ns\/([0-9a-f]{64})\/reclaim\.json$/.exec(p)
+    if (direct) {
+      slugs.add(direct[1]!)
+      continue
+    }
+    const dir = /^ns\/([0-9a-f]{64})\/?$/.exec(p)
+    if (!dir) continue
+    const slug = dir[1]!
+    if (seen.has(slug)) continue
+    seen.add(slug)
+    // The filesystem list is one directory deep: look inside each namespace
+    // for the marker. S3 already returned every key in the loop above.
+    const files = await store.list(`ns/${slug}/`)
+    if (files.includes(reclaimPath(slug))) slugs.add(slug)
+  }
+  return [...slugs]
+}
+
+let retryInFlight: Promise<void> | null = null
+
+/**
+ * Retry every failed reclaim recorded in the store or still pending in this
+ * process. The server calls this at startup and on a timer, so old ciphertext
+ * is purged even when no later write happens. Never throws: a failed retry
+ * leaves its marker for the next pass and logs `reclaim_failed`.
+ */
+export function retryPendingReclaims(): Promise<void> {
+  if (retryInFlight) return retryInFlight
+  retryInFlight = (async () => {
+    try {
+      const store = getStore()
+      const slugs = new Set(pendingFor(store))
+      try {
+        for (const slug of await findPendingReclaims(store)) slugs.add(slug)
+      } catch (err) {
+        logEvent({ event: 'reclaim_scan_failed', nsSlug: '*', reason: reasonName(err) })
+      }
+      for (const slug of slugs) {
+        try {
+          await retryReclaim(slug, store)
+        } catch (err) {
+          pendingFor(store).add(slug)
+          logEvent({ event: 'reclaim_failed', nsSlug: slug, reason: reasonName(err) })
+        }
+      }
+    } catch (err) {
+      logEvent({ event: 'reclaim_scan_failed', nsSlug: '*', reason: reasonName(err) })
+    } finally {
+      retryInFlight = null
+    }
+  })()
+  return retryInFlight
 }
 
 /**

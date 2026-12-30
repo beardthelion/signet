@@ -113,14 +113,21 @@ stay in bucket history. This cleanup uses signed REST calls and needs these
 permissions on the bucket:
 
 - `s3:GetBucketVersioning` - read the bucket's versioning state. Without it,
-the store reports `retains` and its delete is a plain delete.
+  the store reports `retains` and its delete is a plain delete.
 - `s3:ListBucketVersions` - list the versions of a purged blob or old
-manifest.
+  manifest.
 - `s3:DeleteObjectVersion` - delete each old version and delete marker.
+- `s3:ListBucket` - list keys to sweep orphans and find pending-reclaim
+  markers after a restart.
 
 When the policy denies version deletes, or Object Lock or MFA delete blocks
-them, the old versions stay and the server logs `reclaim_failed`. A bucket
-without versioning reports `erases`.
+them, the old versions stay. The server logs `reclaim_failed` and writes a
+pending-reclaim marker in the namespace. It retries the purge at startup and
+every `SIGNET_RECLAIM_RETRY_MS` (default 60000; 0 disables the timer), so old
+ciphertext is removed even when no later write happens. The manifest view and
+the PUT response carry `reclaimPending: true` until the purge succeeds, and
+`signet push` and `signet rekey` print a warning while it is pending. A
+bucket without versioning reports `erases`.
 
 ## Posture
 

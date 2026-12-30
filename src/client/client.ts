@@ -148,6 +148,12 @@ export type PushResult = {
    * intent-base outranks them (SN-084). Re-read and re-add to override.
    */
   tombstoned: string[]
+  /**
+   * True when the store reported that a purge of superseded ciphertext is
+   * still pending (it will retry on its own). Absent on a no-change push,
+   * which sends no request to the store.
+   */
+  reclaimPending?: boolean
 }
 
 export type RekeyResult = {
@@ -167,6 +173,11 @@ export type RekeyResult = {
    * `retains` means superseded ciphertext can stay in the store.
    */
   erasure: 'erases' | 'retains'
+  /**
+   * True when the store has not finished purging superseded ciphertext yet.
+   * It records the failure and retries the purge on its own.
+   */
+  reclaimPending: boolean
   /** Entry keys re-encrypted under the new key (includes the attestation). */
   rekeyed: string[]
   /** Entries the store refused; they are not named in the new manifest. */
@@ -913,6 +924,7 @@ export class SignetClient {
         accepted?: string[]
         deleted?: string[]
         skipped?: { key: string; reason: string }[]
+        reclaimPending?: unknown
       }
       const skipped = result.skipped ?? []
       if (skipped.length) {
@@ -947,6 +959,7 @@ export class SignetClient {
         deleted: result.deleted ?? [],
         overwritten,
         tombstoned,
+        ...(result.reclaimPending === true ? { reclaimPending: true } : {}),
       }
     }
   }
@@ -1286,8 +1299,10 @@ export class SignetClient {
         base?: string
         erasure?: unknown
         skipped?: { key: string; reason: string }[]
+        reclaimPending?: unknown
       }
       const erasure = result.erasure === 'retains' ? 'retains' : 'erases'
+      const reclaimPending = result.reclaimPending === true
       const skipped = result.skipped ?? []
       let lastCanonical = signedManifest.canonical
       if (skipped.length) {
@@ -1332,6 +1347,7 @@ export class SignetClient {
         chain: this.attestations,
         seq: nextSeq,
         erasure,
+        reclaimPending,
         rekeyed: Object.keys(nextEntries),
         skipped,
         chainPublished,
