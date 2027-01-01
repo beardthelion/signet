@@ -562,6 +562,26 @@ async function retryReclaim(nsSlug: string, store: BlobStore): Promise<void> {
   })
 }
 
+/**
+ * Retry a namespace's pending reclaim when an authorized request touches it.
+ * The startup sweep finds markers through the store's list, so a store that
+ * refuses to list after a restart leaves a marker the sweep cannot see. This
+ * reads the marker path directly and is a no-op when no marker exists. Never
+ * throws: a failed retry keeps the marker for the next attempt.
+ */
+export async function retryReclaimForNamespace(namespace: string): Promise<void> {
+  let store: BlobStore | null = null
+  let nsSlug = '*'
+  try {
+    store = getStore()
+    nsSlug = namespaceSlug(namespace)
+    await retryReclaim(nsSlug, store)
+  } catch (err) {
+    if (store) pendingFor(store).add(nsSlug)
+    logEvent({ event: 'reclaim_failed', nsSlug, reason: reasonName(err) })
+  }
+}
+
 /** Slugs that hold a reclaim marker, found through the store's list. */
 async function findPendingReclaims(store: BlobStore): Promise<string[]> {
   const slugs = new Set<string>()

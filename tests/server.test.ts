@@ -465,6 +465,52 @@ describe('durable reclaim retry', () => {
     }
   })
 
+  test('an authorized request retries after a restart when listing is denied', async () => {
+    const id = identity('srv-reclaim-denied-list')
+    const other = identity('srv-reclaim-denied-list-other')
+    const token = await mustToken(id)
+    const otherToken = await mustToken(other)
+    const real = getStore()
+    const slug = namespaceSlug(id.namespace)
+    await putOk(token, id.namespace, { entries: { 'memory/a.md': b64('old-a') } })
+    const hashes = await hashesOf(token, id.namespace)
+    const oldPath = blobPath(slug, hashes['memory/a.md']!)
+    setStore(faultingStore(real, { delete: true, list: false, prune: false }))
+    try {
+      const second = await putOk(token, id.namespace, {
+        base: manifestHash(hashes),
+        entries: { 'memory/a.md': b64('new-a') },
+      })
+      expect(second.reclaimPending).toBe(true)
+      expect(await real.get(oldPath)).not.toBeNull()
+
+      // Restart with a list-denied store: the startup sweep cannot find the
+      // marker through list, and a fresh process has no in-memory pending set.
+      const flags: Flags = { delete: false, list: true, prune: false }
+      setStore(faultingStore(real, flags))
+      await retryPendingReclaims()
+      expect(await real.get(oldPath)).not.toBeNull()
+      expect(await real.get(reclaimPath(slug))).not.toBeNull()
+
+      // A DID without authority cannot trigger the retry.
+      expect((await authed(otherToken, 'GET', nsPath(id.namespace))).status).toBe(403)
+      expect(await real.get(oldPath)).not.toBeNull()
+
+      // An authorized request triggers the retry. The blob goes, but the
+      // purge stays pending while the list is denied.
+      expect((await viewOf(token, id.namespace)).reclaimPending).toBe(true)
+      expect(await real.get(oldPath)).toBeNull()
+      expect(await real.get(reclaimPath(slug))).not.toBeNull()
+
+      // When listing works again, an authorized request finishes the purge.
+      flags.list = false
+      expect((await viewOf(token, id.namespace)).reclaimPending).toBe(false)
+      expect(await real.get(reclaimPath(slug))).toBeNull()
+    } finally {
+      setStore(real)
+    }
+  })
+
   test('a marker read error keeps the recorded paths', async () => {
     const id = identity('srv-reclaim-marker-read')
     const token = await mustToken(id)

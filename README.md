@@ -122,9 +122,11 @@ permissions on the bucket:
 
 When the policy denies version deletes, or Object Lock or MFA delete blocks
 them, the old versions stay. The server logs `reclaim_failed` and writes a
-pending-reclaim marker in the namespace. It retries the purge at startup and
-every `SIGNET_RECLAIM_RETRY_MS` (default 60000; 0 disables the timer), so old
-ciphertext is removed even when no later write happens. The manifest view and
+pending-reclaim marker in the namespace. It retries the purge at startup,
+every `SIGNET_RECLAIM_RETRY_MS` (default 60000; 0 disables the timer), and
+when an authorized request touches the namespace, so old ciphertext is removed
+even when no later write happens or the store cannot list keys after a
+restart. The manifest view and
 the PUT response carry `reclaimPending: true` until the purge succeeds, and
 `signet push` and `signet rekey` print a warning while it is pending. A
 bucket without versioning reports `erases`.

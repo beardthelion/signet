@@ -159,9 +159,10 @@ reclaim prunes old manifest versions while keeping the current one. That
 needs `s3:GetBucketVersioning`, `s3:ListBucketVersions`, and
 `s3:DeleteObjectVersion`. When the policy or Object Lock blocks a version
 delete, reclaim logs `reclaim_failed`, writes a pending-reclaim marker with
-the storage paths still due, and retries at server startup and on a timer. The
-manifest view and the PUT response carry `reclaimPending: true` until the
-purge succeeds, so the holder can see that old ciphertext is still pending.
+the storage paths still due, and retries at server startup, on a timer, and
+when an authorized request touches the namespace. The manifest view and the
+PUT response carry `reclaimPending: true` until the purge succeeds, so the
+holder can see that old ciphertext is still pending.
 
 Signing-key rotation replaces the signing key only. It does not derive a new
 encryption key and does not re-encrypt existing entries (SN-050 to SN-053,

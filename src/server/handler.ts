@@ -43,6 +43,7 @@ import {
   getIntegrityManifest,
   getManifest,
   parseUpsertBody,
+  retryReclaimForNamespace,
   StaleBaseError,
   UnreadableManifestError,
   upsert,
@@ -230,6 +231,11 @@ async function respond(req: Request, ctx: RequestContext): Promise<Response> {
   if (!(await isAuthorizedDid(did, namespace))) {
     return apiError('forbidden', 'did is not authorized for this namespace', 403)
   }
+
+  // An authorized request proves the namespace is live. If a failed reclaim
+  // left a marker the startup sweep could not find without a list, retry the
+  // purge now. Never throws; a failed retry keeps the marker pending.
+  await retryReclaimForNamespace(namespace)
 
   try {
     if (req.method === 'GET') {

@@ -202,11 +202,12 @@ Limits and aftermath:
   sweeps unreferenced blobs. If a delete, list, or manifest prune fails, the
   server logs `reclaim_failed` and writes a pending-reclaim marker
   (`ns/<slug>/reclaim.json`) with the paths still to delete. A retry worker
-  retries the purge at server startup and on a timer, and a later write that
-  changes entries also retries it. The manifest view and the PUT response carry
-  `reclaimPending: true` while the purge is pending, and `signet push` and
-  `signet rekey` print a warning then. The marker is removed when the purge
-  succeeds.
+  retries the purge at server startup and on a timer. An authorized request
+  for the namespace also retries it, so a marker is still found after a
+  restart when the store cannot list keys. The manifest view and the PUT
+  response carry `reclaimPending: true` while the purge is pending, and
+  `signet push` and `signet rekey` print a warning then. The marker is removed
+  only when the purge succeeds.
 - The limit is backend history. A store or backend that keeps old versions
   still holds old ciphertext: an S3 bucket with versioning on keeps old
   versions until they are deleted, and backups or snapshots keep their
@@ -222,9 +223,10 @@ Limits and aftermath:
   `s3:ListBucketVersions`, and `s3:DeleteObjectVersion`. If the policy denies
   version deletes, or Object Lock or MFA delete blocks them, the old versions
   stay. The server logs `reclaim_failed`, records a pending-reclaim marker,
-  and retries the purge at startup and every `SIGNET_RECLAIM_RETRY_MS`
-  (default 60000). `reclaimPending: true` in the manifest view and in the PUT
-  response tells the holder that old ciphertext is still waiting for purge.
+  and retries the purge at startup, every `SIGNET_RECLAIM_RETRY_MS` (default
+  60000), and when an authorized request touches the namespace.
+  `reclaimPending: true` in the manifest view and in the PUT response tells
+  the holder that old ciphertext is still waiting for purge.
   A bucket without versioning reports `erases`. To remove that exposure,
   allow version deletes, delete old versions in the bucket, or move to a
   fresh namespace and bucket.
